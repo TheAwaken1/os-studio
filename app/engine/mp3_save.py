@@ -5,14 +5,22 @@ Batch item 0 is written; mono and stereo are both supported.
 """
 from __future__ import annotations
 
+import io
 import os
 import re
 
 _CBR_KBPS = {"V0": 320, "V2": 256, "V4": 192}
 
+AUDIO_FORMATS = {
+    "mp3": ("audio/mpeg", ".mp3"),
+    "wav": ("audio/wav", ".wav"),
+    "flac": ("audio/flac", ".flac"),
+    "ogg": ("audio/ogg", ".ogg"),
+}
 
-def _pcm16(audio):
-    """AUDIO dict -> (int16 array [samples, channels], sample_rate, channels)."""
+
+def _float_wave(audio):
+    """AUDIO dict -> (float32 array [samples, channels] clipped to [-1, 1], sample_rate, channels)."""
     import numpy as np
 
     wave = audio["waveform"]
@@ -23,10 +31,55 @@ def _pcm16(audio):
         wave = wave[0]
     elif wave.ndim == 1:        # [samples]
         wave = wave[None, :]
-    if wave.shape[0] > 2:       # LAME takes mono or stereo
+    if wave.shape[0] > 2:       # mono or stereo
         wave = wave[:2]
-    pcm = (np.clip(wave.T, -1.0, 1.0) * 32767.0).astype(np.int16)
-    return np.ascontiguousarray(pcm), int(audio["sample_rate"]), int(wave.shape[0])
+    clipped = np.ascontiguousarray(np.clip(wave.T, -1.0, 1.0), dtype=np.float32)
+    return clipped, int(audio["sample_rate"]), int(wave.shape[0])
+
+
+def _pcm16(audio):
+    """AUDIO dict -> (int16 array [samples, channels], sample_rate, channels)."""
+    import numpy as np
+
+    clipped, sr, channels = _float_wave(audio)
+    pcm = (clipped * 32767.0).astype(np.int16)
+    return np.ascontiguousarray(pcm), sr, channels
+
+
+def write_flac(audio, path: str) -> str:
+    """Write a lossless 24-bit FLAC master of `audio` to `path`."""
+    import soundfile as sf
+
+    clipped, sr, _channels = _float_wave(audio)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    sf.write(path, clipped, sr, format="FLAC", subtype="PCM_24")
+    return path
+
+
+def export_audio_bytes(source_path: str, fmt: str) -> tuple[bytes, str, str]:
+    """Convert `source_path` (lossless .flac or legacy .mp3) to WAV, FLAC, or OGG bytes."""
+    import numpy as np
+    import soundfile as sf
+
+    key = (fmt or "mp3").strip().lower()
+    if key not in AUDIO_FORMATS or key == "mp3":
+        raise ValueError(f"Unsupported export format: {fmt}")
+    mime, ext = AUDIO_FORMATS[key]
+    try:
+        data, sr = sf.read(source_path, dtype="float32", always_2d=True)
+    except Exception:
+        import librosa
+        wave, sr = librosa.load(source_path, sr=None, mono=False)
+        data = np.atleast_2d(wave).T.astype(np.float32)
+    data = np.clip(data, -1.0, 1.0)
+    buf = io.BytesIO()
+    if key == "wav":
+        sf.write(buf, data, int(sr), format="WAV", subtype="PCM_24")
+    elif key == "flac":
+        sf.write(buf, data, int(sr), format="FLAC", subtype="PCM_24")
+    elif key == "ogg":
+        sf.write(buf, data, int(sr), format="OGG", subtype="VORBIS")
+    return buf.getvalue(), mime, ext
 
 
 def write_mp3(audio, path: str, quality: str = "V0") -> str:

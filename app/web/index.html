@@ -73,6 +73,9 @@
         <button type="button" role="radio" data-follow="melody" title="Keep the tune; the band plays its own chords">Melody</button>
         <button type="button" role="radio" data-follow="full" title="Keep the tune and the chords under it">Melody + chords</button>
       </div>
+      <a class="btn small" id="coverDlAbc" download title="Download the SheetSage2 ABC score for the selected mode">
+        <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"/></svg><span>Download ABC</span>
+      </a>
       <button class="link" type="button" id="coverStop">Stop covering</button>
     </div>
 
@@ -361,6 +364,11 @@
             </div>
             <span class="hint" id="takesHint">Each take is a new performance of the same song: same lyrics, style and singer.</span>
           </div>
+          <label class="autoplay-opt" for="chkAutoplay">
+            <input type="checkbox" id="chkAutoplay">
+            <span>Autoplay when ready</span>
+            <span class="hint">Off by default; for a batch, plays take 1 once all takes finish.</span>
+          </label>
           <button class="btn primary big" id="btnMake">
             <svg viewBox="0 0 24 24"><path d="M8 5.5v13l11-6.5z"/></svg>
             <span>Make the song</span>
@@ -467,12 +475,24 @@
               <svg viewBox="0 0 24 24"><path d="M9 18V6l10-2v12M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0zm10-2a3 3 0 1 1-6 0 3 3 0 0 1 6 0z"/></svg><span>Music &amp; vocals</span>
             </button>
           </div>
-          <div class="row">
-            <a class="btn small" id="dlMp3" download>
-              <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"/></svg><span>MP3</span>
-            </a>
+          <div class="row wrap">
+            <span class="dl-group">
+              <select id="dlFormat" aria-label="Output format">
+                <option value="" selected>Output format</option>
+                <option value="mp3">MP3 (320 kbps)</option>
+                <option value="wav">WAV (24-bit)</option>
+                <option value="flac">FLAC (24-bit)</option>
+                <option value="ogg">OGG Vorbis</option>
+              </select>
+              <a class="btn small" id="dlMp3" download>
+                <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"/></svg><span>MP3</span>
+              </a>
+            </span>
             <a class="btn small" id="dlLrc" download>
               <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"/></svg><span>Lyrics (.lrc)</span>
+            </a>
+            <a class="btn small" id="dlAbc" download hidden>
+              <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"/></svg><span>Score (.abc)</span>
             </a>
             <button class="btn small" id="btnShow" title="Show the file in Explorer">
               <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>Show file</span>

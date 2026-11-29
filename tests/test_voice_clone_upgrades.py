@@ -209,6 +209,20 @@ class RoformerAndMixTests(unittest.TestCase):
         extra = "[verse]\nA\n\n[chorus]\nB\n\n[verse]\nC\n\n[chorus]\nD\n"
         self.assertEqual(lrc_mod._matched_section_windows(extra, seconds=32.0, structure=abc), [])
 
+        # Score has % verse + % pre-chorus while lyrics put all lines under [Verse 1] -> [Chorus]:
+        # [Verse 1] MUST extend across the skipped sung % pre-chorus (8-24s), not stop at 16s!
+        abc_pre = (
+            "X:1\nM:4/4\nL:1/16\nQ:1/4=120\n"
+            "% intro\nV: Vocal\nZ4|\n"
+            "% verse\nV: Vocal\nC4D4E4F4|C4D4E4F4|C4D4E4F4|C4D4E4F4|\n"
+            "% pre-chorus\nV: Vocal\nE4F4G4A4|E4F4G4A4|E4F4G4A4|E4F4G4A4|\n"
+            "% chorus\nV: Vocal\nG4A4B4c4|G4A4B4c4|G4A4B4c4|G4A4B4c4|\n"
+        )
+        lyrics_no_pre = "[Verse 1]\nLine 1\nLine 2\n\n[Chorus]\nHook line\n"
+        secs_pre = lrc_mod._matched_section_windows(lyrics_no_pre, seconds=32.0, structure=abc_pre)
+        self.assertEqual([(n, round(s, 1), round(e, 1)) for n, _l, s, e in secs_pre],
+                         [("verse", 8.0, 24.0), ("chorus", 24.0, 32.0)])
+
     def test_whisper_loop_line_filter(self):
         self.assertTrue(service._is_whisper_loop_line("No, no, no, no, no, no"))
         self.assertTrue(service._is_whisper_loop_line("la la la la la la"))

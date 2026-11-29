@@ -529,3 +529,32 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--mint); ou
   .top { flex-wrap: wrap; padding: 14px 16px; }
   .top-right { width: 100%; min-width: 0; flex-wrap: wrap; }
 }
+
+.autoplay-opt {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  font-size: 13.5px; font-weight: 550; color: var(--text); cursor: pointer; user-select: none;
+}
+.autoplay-opt .hint { font-weight: 400; color: var(--muted); }
+.autoplay-opt input[type="checkbox"] {
+  appearance: none; width: 18px; height: 18px; margin: 0; flex: none;
+  border-radius: 6px; border: 1.5px solid var(--line-2); background: rgba(0, 0, 0, .35);
+  display: grid; place-items: center; cursor: pointer; transition: .15s;
+}
+.autoplay-opt input[type="checkbox"]:hover { border-color: var(--amber); }
+.autoplay-opt input[type="checkbox"]:checked {
+  background: var(--amber); border-color: var(--amber);
+}
+.autoplay-opt input[type="checkbox"]:checked::after {
+  content: ""; width: 5px; height: 9px;
+  border: solid var(--ink); border-width: 0 2.2px 2.2px 0;
+  transform: rotate(45deg) translate(-1px, -1px);
+}
+.dl-group { display: inline-flex; align-items: center; gap: 6px; }
+.dl-group select {
+  width: auto; height: 32px; padding: 0 30px 0 11px;
+  border-radius: 10px; border: 1px solid var(--line-2);
+  background-color: var(--panel-2); color: var(--text);
+  font: inherit; font-size: 13px; font-weight: 550; cursor: pointer;
+}
+.dl-group select:hover { background-color: rgba(255, 255, 255, .12); border-color: rgba(255, 255, 255, .28); }
+.dl-group select option { background: #171a21; color: var(--text); }

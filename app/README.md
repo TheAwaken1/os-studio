@@ -95,10 +95,12 @@ subsequent tweaks finish in seconds.
 
 A second song with the same title is saved as "Title 2", then "Title 3".
 
-Finished songs live in `output\songs\` as `Title_00001.mp3` with a matching
-`.lrc` (timed lyrics), `.json` (the settings used) and, for cloned voices,
-`.ai.mp3` (the original AI singer). `.instrumental.mp3` / `.vocals.mp3` are the
-split halves, and `.abc` is the melody score when melody planning was on.
+Finished songs live in `output\songs\` as `Title_00001.mp3` (320 kbps CBR for
+exact seeking) alongside a lossless 24-bit `.flac` master for **WAV / FLAC / OGG / MP3**
+downloads, a matching `.lrc` (timed lyrics), `.json` (the settings used) and, for
+cloned voices, `.ai.mp3`/`.ai.flac` (the original AI singer). `.instrumental.*` /
+`.vocals.*` are the split halves, and `.abc` is the downloadable melody score
+when melody planning or a SheetSage2 cover was used.
 
 ## How long things take (RTX 5080)
 

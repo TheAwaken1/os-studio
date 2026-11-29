@@ -32,7 +32,7 @@
     presets: [], styleLibrary: [], styleSets: {}, styleEngine: "yue2", voices: [], singers: [], singer: "", singerOwn: false, songs: [], writers: [], writer: "", defaultWriter: "",
     songModels: [], songModel: "auto", autoSongModel: "",
     sections: [], structure: [], lines: 4, secondsPerLine: 3.9, engine: "starting",
-    job: null, handledJob: 0, logSeq: 0, startedJobs: new Set(), takes: 1, takeRun: null, instrumental: false, cover: null, coverFile: null,   // jobs this page started (only it autoplays them)
+    job: null, handledJob: 0, logSeq: 0, startedJobs: new Set(), takes: 1, takeRun: null, autoplay: false, dlFormat: "", instrumental: false, cover: null, coverFile: null,   // jobs this page started (only it autoplays them)
     current: null, version: "", lrc: null, undo: null,
   };
   const audio = $("audio");
@@ -782,24 +782,40 @@
       const song = state.songs.find((s) => s.id === job.result.song.id) || job.result.song;
       // Every open copy of the app sees the finished job; only the one that started it plays it.
       const mine = state.startedJobs.has(job.id);
-      if (!state.current || (mine && audio.paused && state.mode !== "listen")) loadSong(song, mine);
+      const run = mine ? state.takeRun : null;
+      if (run) {
+        run.done += 1;
+        if (!run.firstSong) run.firstSong = song;
+      }
+      const isBatch = Boolean(run && run.total > 1);
+      const batchDone = !isBatch || run.done >= run.total;
+      const idle = audio.paused || audio.ended;
+      // Opt-in autoplay (off by default): single song plays when ready; a batch plays take 1 once all takes finish.
+      if (!isBatch) {
+        const shouldPlay = Boolean(mine && state.autoplay && idle);
+        if (!state.current || (mine && idle && state.mode !== "listen") || shouldPlay) loadSong(song, shouldPlay);
+      } else {
+        if (!state.current || (mine && run.done === 1 && idle && state.mode !== "listen")) loadSong(song, false);
+      }
       guide.made = { id: song.id, title: song.title };
       guide.remix = null;
       state.draftDone = true;
       saveDraft(); renderGuide();
-      const run = mine ? state.takeRun : null;
-      if (run) run.done += 1;
-      const label = run && run.total > 1 ? `Take ${run.done} of ${run.total}, "${song.title}",` : `"${song.title}"`;
+      const label = isBatch ? `Take ${run.done} of ${run.total}, "${song.title}",` : `"${song.title}"`;
       const warnings = (job.result.song && job.result.song.warnings) || [];
       if (song.cut_short) {
         toast(`${label} is ready, but it ran into the length limit and may end abruptly. Shorten the lyrics, or raise Graphics memory in More options.`, "error");
       } else if (warnings.length) {
         toast(`${label} is ready, with a fallback: ${warnings.join(" ")}`, "error", { label: "Details", run: () => openDrawer(true) });
       } else toast(`${label} is ready.`, "ok", { label: "Listen", run: () => listenTo(song) });
-      if (run && run.done < run.total) {
+      if (run && !batchDone) {
         if (!await startTake()) { state.takeRun = null; renderTakes(); }
       } else {
-        if (run && run.total > 1) toast(`All ${run.total} takes are ready in your songs.`, "ok", { label: "Listen", run: () => listenTo(song) });
+        if (isBatch) {
+          const first = (run.firstSong && state.songs.find((s) => s.id === run.firstSong.id)) || run.firstSong || song;
+          if (state.autoplay && (audio.paused || audio.ended) && first) loadSong(first, true);
+          toast(`All ${run.total} takes are ready in your songs.`, "ok", { label: "Listen", run: () => listenTo(first) });
+        }
         state.takeRun = null; renderTakes();
       }
     } else if (job.kind === "cover") {
@@ -1021,6 +1037,10 @@
       const use = el("button", "btn small", "Use");
       use.type = "button";
       use.onclick = () => { $("coverDlg").close(); applyCover(c); };
+      const abcLink = el("a", "btn small", "ABC");
+      abcLink.href = `/api/covers/${encodeURIComponent(c.id)}/abc?follow=full`;
+      abcLink.download = "";
+      abcLink.title = `Download SheetSage2 ABC score for "${c.name}"`;
       const del = el("button", "icon-btn small");
       del.type = "button"; del.innerHTML = ICON.close;
       del.title = `Forget the analysis of "${c.name}"`; del.setAttribute("aria-label", del.title);
@@ -1028,7 +1048,7 @@
         try { await api("/api/covers/" + c.id, { method: "DELETE" }); li.remove(); if (!list.children.length) $("coverRecent").hidden = true; }
         catch (err) { toast(err.message, "error"); }
       };
-      li.append(use, del);
+      li.append(use, abcLink, del);
       return li;
     }));
     $("coverRecent").hidden = !covers.length;
@@ -1117,10 +1137,18 @@
       }
     }
     $("coverText").textContent = msg;
+    const follow = c.follow || "melody";
     document.querySelectorAll("#coverFollow [data-follow]").forEach((b) => {
-      const on = b.dataset.follow === (c.follow || "melody");
+      const on = b.dataset.follow === follow;
       b.classList.toggle("on", on); b.setAttribute("aria-checked", String(on));
     });
+    const dlAbc = $("coverDlAbc");
+    if (dlAbc) {
+      dlAbc.href = `/api/covers/${encodeURIComponent(c.id)}/abc?follow=${encodeURIComponent(follow)}`;
+      dlAbc.title = follow === "full"
+        ? "Download SheetSage2 ABC score (Melody + chords)"
+        : "Download SheetSage2 ABC score (Melody)";
+    }
   }
 
   async function refreshCoverInfo() {
@@ -1644,13 +1672,46 @@
     if (node) node.querySelectorAll(".w").forEach((w) => w.classList.toggle("sung", Number(w.dataset.t) <= t));
   }
 
-  function mediaUrl(song, version, download) {
+  function mediaUrl(song, version, download, format) {
     const params = new URLSearchParams();
     if (version) params.set("v", version);
+    if (format && format !== "mp3") params.set("format", format);
     if (download) params.set("dl", "1");
     else if (song && song.updated) params.set("t", String(Math.round(song.updated)));
     const q = params.toString();
     return "/media/" + song.id + (q ? "?" + q : "");
+  }
+
+  function updateDownloadLinks(song) {
+    if (!song) return;
+    const rawFmt = ["mp3", "wav", "flac", "ogg"].includes(state.dlFormat) ? state.dlFormat : "";
+    const fmt = rawFmt || "mp3";
+    const sel = $("dlFormat");
+    const hasLossless = Array.isArray(song.lossless_versions)
+      ? song.lossless_versions.includes(state.version || "")
+      : Boolean(song.has_lossless && !state.version);
+    if (sel) {
+      sel.value = rawFmt;
+      const optWav = sel.querySelector('option[value="wav"]');
+      const optFlac = sel.querySelector('option[value="flac"]');
+      if (optWav) optWav.textContent = hasLossless ? "WAV (lossless 24-bit)" : "WAV (from MP3)";
+      if (optFlac) optFlac.textContent = hasLossless ? "FLAC (lossless 24-bit)" : "FLAC (from MP3)";
+    }
+    const dl = $("dlMp3");
+    if (dl) {
+      dl.href = mediaUrl(song, state.version, true, fmt);
+      const label = dl.querySelector("span");
+      if (label) label.textContent = fmt.toUpperCase();
+      dl.title = fmt === "mp3" ? "Download 320 kbps MP3"
+        : fmt === "ogg" ? "Download OGG Vorbis"
+        : hasLossless ? `Download lossless 24-bit ${fmt.toUpperCase()}`
+        : `Download ${fmt.toUpperCase()} (converted from older MP3)`;
+    }
+    const dlAbc = $("dlAbc");
+    if (dlAbc) {
+      dlAbc.href = "/api/songs/" + song.id + "/abc?dl=1";
+      dlAbc.hidden = !song.has_score;
+    }
   }
 
   async function loadSong(song, autoplay, options = {}) {
@@ -1668,7 +1729,7 @@
     renderVersions(song);
     $("btnSplit").hidden = song.instrumental || (song.has_inst && song.has_vocals);
     $("btnReclone").hidden = Boolean(song.instrumental);
-    $("dlMp3").href = mediaUrl(song, state.version, true);
+    updateDownloadLinks(song);
     $("dlLrc").href = "/api/songs/" + song.id + "/lrc?dl=1";
     $("dlLrc").hidden = !song.has_lrc;
     $("btnReuse").hidden = !song.lyrics;
@@ -1728,7 +1789,7 @@
     state.version = version;
     state.pendingSeek = { id: song.id, version, time: at };
     $("versionSeg").querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.v === version));
-    $("dlMp3").href = mediaUrl(song, version, true);
+    updateDownloadLinks(song);
     audio.src = mediaUrl(song, version);
     loadViz(song, version);
     updateMediaMetadata(); reflectPlayback();
@@ -2549,6 +2610,26 @@
     renderVocals();
     try { state.takes = Math.min(4, Math.max(1, Number(localStorage.getItem("yss.takes")) || 1)); } catch (_) { /* default 1 */ }
     renderTakes();
+    try { state.autoplay = localStorage.getItem("yss.autoplay") === "1"; } catch (_) { state.autoplay = false; }
+    if ($("chkAutoplay")) {
+      $("chkAutoplay").checked = state.autoplay;
+      $("chkAutoplay").addEventListener("change", () => {
+        state.autoplay = Boolean($("chkAutoplay").checked);
+        try { localStorage.setItem("yss.autoplay", state.autoplay ? "1" : "0"); } catch (_) {}
+      });
+    }
+    try {
+      const savedFmt = localStorage.getItem("yss.dlFormat");
+      if (["", "mp3", "wav", "flac", "ogg"].includes(savedFmt)) state.dlFormat = savedFmt;
+    } catch (_) { state.dlFormat = ""; }
+    if ($("dlFormat")) {
+      $("dlFormat").value = state.dlFormat;
+      $("dlFormat").addEventListener("change", () => {
+        state.dlFormat = $("dlFormat").value;
+        try { localStorage.setItem("yss.dlFormat", state.dlFormat); } catch (_) {}
+        if (state.current) updateDownloadLinks(state.current);
+      });
+    }
     $("btnCancel").onclick = () => {
       $("btnCancel").disabled = true;
       $("btnCancel").textContent = "Cancelling…";     // model loads finish before they can stop

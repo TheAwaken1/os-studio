@@ -517,12 +517,25 @@ def _matched_section_windows(lyrics: str, seconds: float,
 
     out: list[tuple[str, list[str], float, float]] = []
     for k, (name, lines, s0, s1, span_idx) in enumerate(matched):
-        # If no sung score spans remain after the last lyric block, let the final
-        # block reach the end of the audio so late closing ad-libs are never clipped.
-        if k == len(matched) - 1:
-            trailing_sung = any(spans[j][2] not in _NON_SINGING for j in range(span_idx + 1, len(spans)))
-            if not trailing_sung:
-                s1 = seconds
+        if k == 0:
+            # If any sung score span came before the first matched block, include it on the left.
+            for j in range(0, span_idx):
+                if spans[j][2] not in _NON_SINGING:
+                    s0 = min(s0, spans[j][0])
+                    break
+        if k < len(matched) - 1:
+            # If the ABC score has extra sung sections between two consecutive lyric blocks
+            # (e.g. score has % verse + % pre-chorus while lyrics put all 8 lines under [Verse 1]),
+            # extend this block across those skipped sung spans while still stopping before any
+            # instrumental/interlude break.
+            next_span_idx = matched[k + 1][4]
+            for j in range(span_idx + 1, next_span_idx):
+                if spans[j][2] not in _NON_SINGING:
+                    s1 = max(s1, spans[j][1])
+        else:
+            # Final block: extend across any remaining sung spans, or to end of audio if only
+            # non-singing spans (outro) remain so late closing ad-libs are never clipped.
+            s1 = seconds
         out.append((name, lines, s0, min(seconds, max(s1, s0 + 0.5))))
     return out
 
@@ -562,6 +575,7 @@ def line_windows(lyrics: str, seconds: float, structure: str = "",
         # Match lyric blocks to score spans monotonically in written order so an
         # unmatched middle section (e.g. Chorus/Verse 2) is NEVER moved after [Outro].
         matched: list[tuple[float, float] | None] = [None] * len(blocks)
+        matched_span: list[int | None] = [None] * len(blocks)
         cursor = 0
         for b_idx, (name, _lines) in enumerate(blocks):
             if cursor >= len(spans):
@@ -572,7 +586,21 @@ def line_windows(lyrics: str, seconds: float, structure: str = "",
                                 if spans[i][2] not in _NON_SINGING), None)
             if match_i is not None:
                 matched[b_idx] = (spans[match_i][0], spans[match_i][1])
+                matched_span[b_idx] = match_i
                 cursor = match_i + 1
+
+        # Absorb skipped sung score spans (e.g. % pre-chorus between [Verse 1] and [Chorus])
+        for b_idx in range(len(blocks) - 1):
+            if matched[b_idx] is None or matched_span[b_idx] is None:
+                continue
+            nxt = b_idx + 1
+            if matched[nxt] is None or matched_span[nxt] is None:
+                continue
+            s0, s1 = matched[b_idx]
+            for j in range(matched_span[b_idx] + 1, matched_span[nxt]):
+                if spans[j][2] not in _NON_SINGING:
+                    s1 = max(s1, spans[j][1])
+            matched[b_idx] = (s0, s1)
 
         def _spread_blocks(indices: list[int], t_start: float, t_end: float) -> None:
             weights = [max(1, len(blocks[k][1])) for k in indices]
@@ -1077,7 +1105,7 @@ class SongLyricsToLRC:
                 prev_end = 0.0
                 sec_ok = True
                 for idx_s, (_b_name, b_lines, s0, s1) in enumerate(sec_windows):
-                    pad = 2.0
+                    pad = 3.0
                     win_s = max(prev_end, s0 - pad)
                     win_e = seconds if idx_s == len(sec_windows) - 1 else min(seconds, s1 + pad)
                     if win_e <= win_s + 0.4:
@@ -1090,9 +1118,22 @@ class SongLyricsToLRC:
                     )
                     b_ev = _line_evidence(seg_res, b_lines)
                     b_words = _word_starts(seg_res, b_lines)
+                    last_t = next((e[1] for e in reversed(b_ev) if e[1] is not None), None)
+                    # Guard against an artificial right-edge wall squishing the tail of a section:
+                    # if the last line slammed into win_e and >=2 long lines got compressed <1.2s,
+                    # fall back to full-span alignment rather than keeping drifted lines.
+                    if idx_s < len(sec_windows) - 1 and last_t is not None and last_t >= win_e - 0.15 and len(b_lines) >= 4:
+                        tail_squished = 0
+                        for k_ln in range(max(0, len(b_lines) - 4), len(b_lines) - 1):
+                            a_k, b_k = b_ev[k_ln][0], b_ev[k_ln + 1][0]
+                            if a_k is not None and b_k is not None and len(_word_tokens(b_lines[k_ln])) >= 6 and (b_k - a_k) < 1.2:
+                                tail_squished += 1
+                        if tail_squished >= 2:
+                            print(f"[SongLRC] Section '{_b_name}' hit window edge ({win_e:.1f}s); falling back to full-span")
+                            sec_ok = False
+                            break
                     sec_ev.extend(b_ev)
                     sec_words.extend(b_words)
-                    last_t = next((e[1] for e in reversed(b_ev) if e[1] is not None), None)
                     if last_t is not None:
                         prev_end = max(prev_end, last_t)
                 if sec_ok and len(sec_ev) == n:
@@ -1179,7 +1220,7 @@ class SongLyricsToLRC:
             # Count what was actually written. Counting evidence instead
             # reported success for lines the writer had dropped.
             written = sum(1 for row in lrc.splitlines()
-                          if row.startswith("[") and "]" in row
+                          if re.match(r"^\[\d+:\d+(?:\.\d+)?\]", row)
                           and row.split("]", 1)[1].strip())
             guessed = sum(1 for item in evidence if item[0] is None or item[2] == 0)
             detail = f", {guessed} interpolated" if guessed else ""

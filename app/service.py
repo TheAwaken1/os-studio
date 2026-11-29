@@ -1090,13 +1090,22 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                     _check()
 
                 rep.start("save")
+                import mp3_save as _mp3_mod
+                _write_flac = getattr(_mp3_mod, "write_flac", None)
                 mp3 = next_song_path(safe_title, folder_paths.get_output_directory())
                 write_mp3(final, mp3)
+                if _write_flac:
+                    _write_flac(final, library.sidecar(mp3, ".flac"))
                 if voice:
                     write_mp3(original, library.sidecar(mp3, ".ai.mp3"))
+                    if _write_flac:
+                        _write_flac(original, library.sidecar(mp3, ".ai.flac"))
                 if parts:                                # the split was free: keep both halves
                     write_mp3(parts[0], library.sidecar(mp3, ".vocals.mp3"))
                     write_mp3(parts[1], library.sidecar(mp3, ".instrumental.mp3"))
+                    if _write_flac:
+                        _write_flac(parts[0], library.sidecar(mp3, ".vocals.flac"))
+                        _write_flac(parts[1], library.sidecar(mp3, ".instrumental.flac"))
                 if lrc is not None:
                     with open(library.sidecar(mp3, ".lrc"), "w", encoding="utf-8", newline="\n") as fh:
                         fh.write(str(lrc))
@@ -1355,7 +1364,7 @@ def split_song(sid: str) -> dict:
         try:
             with torch.inference_mode():
                 rep.start("prepare")
-                audio = _read_clip(mp3)
+                audio = _read_clip(library.lossless_path(mp3, "") or mp3)
                 _check()
                 rep.start("split")
                 _make_room(3.0, keep="voice")
@@ -1363,14 +1372,19 @@ def split_song(sid: str) -> dict:
                 _park_voice_models()
                 _check()
                 rep.start("save")
+                import mp3_save as _mp3_mod
+                _write_flac = getattr(_mp3_mod, "write_flac", None)
                 write_mp3(music, library.sidecar(mp3, ".instrumental.mp3"))
                 write_mp3(vocals, library.sidecar(mp3, ".vocals.mp3"))
+                if _write_flac:
+                    _write_flac(music, library.sidecar(mp3, ".instrumental.flac"))
+                    _write_flac(vocals, library.sidecar(mp3, ".vocals.flac"))
                 print(f"[studio] split {os.path.basename(mp3)} in {time.time() - started:.0f}s", flush=True)
             rep.finish()
             return library.describe(mp3)
         except Cancelled as exc:
             _release_after_cancel(exc)
-            for ext in (".instrumental.mp3", ".vocals.mp3"):    # never leave half a pair
+            for ext in (".instrumental.mp3", ".vocals.mp3", ".instrumental.flac", ".vocals.flac"):    # never leave half a pair
                 try:
                     os.remove(library.sidecar(mp3, ext))
                 except OSError:
@@ -1457,11 +1471,16 @@ def reclone_song(sid: str, voice: str, voice_settings: dict | None = None) -> di
                 ai_mp3 = library.sidecar(mp3, ".ai.mp3")
                 if not os.path.isfile(ai_mp3):
                     shutil.copy2(mp3, ai_mp3)       # preserve the original AI-singer mix
-                st = os.stat(ai_mp3)
+                main_flac = library.sidecar(mp3, ".flac")
+                ai_flac = library.sidecar(mp3, ".ai.flac")
+                if os.path.isfile(main_flac) and not os.path.isfile(ai_flac):
+                    shutil.copy2(main_flac, ai_flac)
+                src_audio = ai_flac if os.path.isfile(ai_flac) else ai_mp3
+                st = os.stat(src_audio)
                 cache_key = hashlib.sha1(
-                    f"roformer_v1|{os.path.abspath(ai_mp3)}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8")
+                    f"roformer_v1|{os.path.abspath(src_audio)}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8")
                 ).hexdigest()[:20]
-                audio = _read_clip(ai_mp3)
+                audio = _read_clip(src_audio)
                 _check()
 
                 final, vocals_out, music, all_vocals, _semitones, sep_info = _clone_and_mix(
@@ -1489,23 +1508,36 @@ def reclone_song(sid: str, voice: str, voice_settings: dict | None = None) -> di
                         print(f"[studio] skipped LRC repair: {exc}", flush=True)
 
                 rep.start("save")
+                import mp3_save as _mp3_mod
+                _write_flac = getattr(_mp3_mod, "write_flac", None)
                 # Write via temp files so a failure never leaves a half-written song
                 tmp_main = mp3 + ".reclone.tmp.mp3"
                 tmp_voc = library.sidecar(mp3, ".vocals.mp3") + ".reclone.tmp.mp3"
                 tmp_inst = library.sidecar(mp3, ".instrumental.mp3") + ".reclone.tmp.mp3"
+                tmp_main_flac = library.sidecar(mp3, ".flac") + ".reclone.tmp.flac"
+                tmp_voc_flac = library.sidecar(mp3, ".vocals.flac") + ".reclone.tmp.flac"
+                tmp_inst_flac = library.sidecar(mp3, ".instrumental.flac") + ".reclone.tmp.flac"
                 try:
                     write_mp3(final, tmp_main)
                     write_mp3(vocals_out, tmp_voc)
                     write_mp3(music, tmp_inst)
+                    if _write_flac:
+                        _write_flac(final, tmp_main_flac)
+                        _write_flac(vocals_out, tmp_voc_flac)
+                        _write_flac(music, tmp_inst_flac)
                     os.replace(tmp_main, mp3)
                     os.replace(tmp_voc, library.sidecar(mp3, ".vocals.mp3"))
                     os.replace(tmp_inst, library.sidecar(mp3, ".instrumental.mp3"))
+                    if _write_flac:
+                        os.replace(tmp_main_flac, library.sidecar(mp3, ".flac"))
+                        os.replace(tmp_voc_flac, library.sidecar(mp3, ".vocals.flac"))
+                        os.replace(tmp_inst_flac, library.sidecar(mp3, ".instrumental.flac"))
                     if repaired_lrc:
                         with open(lrc_path, "w", encoding="utf-8", newline="\n") as fh:
                             fh.write(str(repaired_lrc))
                         print(f"[studio] repaired scrambled LRC for {os.path.basename(mp3)}", flush=True)
                 finally:
-                    for p in (tmp_main, tmp_voc, tmp_inst):
+                    for p in (tmp_main, tmp_voc, tmp_inst, tmp_main_flac, tmp_voc_flac, tmp_inst_flac):
                         if os.path.isfile(p):
                             try:
                                 os.remove(p)

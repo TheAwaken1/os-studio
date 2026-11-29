@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.parse
 import urllib.request
 import webbrowser
 
@@ -29,7 +30,7 @@ for _p in (os.path.join(ROOT, "shims"), os.path.join(ROOT, "engine"), ROOT):
         sys.path.insert(0, _p)
 
 from fastapi import FastAPI, HTTPException, Request  # noqa: E402
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse  # noqa: E402
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
@@ -618,6 +619,32 @@ def api_cover_song(sid: str, lyrics: str = "song"):
     return _start("cover", run)
 
 
+def _download_header(filename: str) -> dict:
+    """RFC 5987 Content-Disposition header safe for UTF-8 song titles on all browsers."""
+    clean = os.path.basename(filename).replace('"', "'")
+    ascii_fallback = clean.encode("ascii", "ignore").decode("ascii").strip() or "download"
+    encoded = urllib.parse.quote(clean, safe="")
+    return {"Content-Disposition": f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'}
+
+
+@app.get("/api/covers/{cid}/abc")
+def api_cover_abc(cid: str, follow: str = "melody"):
+    """Download the SheetSage2 ABC score for a saved cover ('melody' or 'full')."""
+    if follow not in ("melody", "full"):
+        raise HTTPException(400, "follow must be 'melody' or 'full'.")
+    try:
+        plan = library.get_cover(cid)
+    except (FileNotFoundError, OSError, ValueError):
+        raise HTTPException(404, "That cover is no longer on this PC.") from None
+    abc = plan.get("full_abc") if follow == "full" else plan.get("melody_abc")
+    if not (abc or "").strip():
+        raise HTTPException(404, "No ABC score saved for this cover.")
+    stem = "".join(c if c.isalnum() or c in "-_ " else "_" for c in (plan.get("name") or cid)).strip() or "cover"
+    suffix = "chords" if follow == "full" else "melody"
+    return Response(content=abc.strip() + "\n", media_type="text/plain; charset=utf-8",
+                    headers=_download_header(f"{stem}-{suffix}.abc"))
+
+
 @app.delete("/api/covers/{cid}")
 def api_delete_cover(cid: str):
     try:
@@ -701,6 +728,20 @@ def api_lrc(sid: str, dl: int = 0):
         raise HTTPException(404, "No timed lyrics for this song.") from None
 
 
+@app.get("/api/songs/{sid}/abc", response_class=PlainTextResponse)
+def api_song_abc(sid: str, dl: int = 0):
+    try:
+        path = library.sidecar(library.song_path(sid), ".abc")
+        if not os.path.isfile(path):
+            raise FileNotFoundError(path)
+        if dl:
+            return FileResponse(path, media_type="text/plain; charset=utf-8", filename=os.path.basename(path))
+        with open(path, encoding="utf-8") as fh:
+            return PlainTextResponse(fh.read())
+    except FileNotFoundError:
+        raise HTTPException(404, "No ABC score for this song.") from None
+
+
 @app.get("/api/songs/{sid}/viz")
 def api_song_viz(sid: str, v: str = ""):
     """Measured waveform + spectrum for the player. Works on every device, no Web Audio."""
@@ -716,14 +757,30 @@ def api_song_viz(sid: str, v: str = ""):
 
 
 @app.get("/media/{sid}")
-def media(sid: str, v: str = "", dl: int = 0):
+def media(sid: str, v: str = "", dl: int = 0, format: str = "mp3"):
+    fmt = (format or "mp3").strip().lower()
+    if fmt not in ("mp3", "wav", "flac", "ogg"):
+        raise HTTPException(400, "Supported audio formats are mp3, wav, flac, and ogg.")
     try:
-        path = library.song_path(sid)
+        base = library.song_path(sid)
     except FileNotFoundError:
         raise HTTPException(404, "That song is no longer on disk.") from None
-    path = library.version_path(path, v)
-    return FileResponse(path, media_type="audio/mpeg",
-                        filename=os.path.basename(path) if dl else None)
+    mp3_path = library.version_path(base, v)
+    if fmt == "mp3":
+        return FileResponse(mp3_path, media_type="audio/mpeg",
+                            filename=os.path.basename(mp3_path) if dl else None)
+    src = library.lossless_path(base, v) or mp3_path
+    dl_name = os.path.splitext(os.path.basename(mp3_path))[0] + "." + fmt
+    if fmt == "flac" and src.lower().endswith(".flac"):
+        return FileResponse(src, media_type="audio/flac",
+                            filename=dl_name if dl else None)
+    import mp3_save
+    try:
+        data, mime, _ext = mp3_save.export_audio_bytes(src, fmt)
+    except Exception as exc:
+        raise HTTPException(500, f"Could not export {fmt.upper()}: {exc}") from None
+    headers = _download_header(dl_name) if dl else {}
+    return Response(content=data, media_type=mime, headers=headers)
 
 
 @app.get("/api/voices")

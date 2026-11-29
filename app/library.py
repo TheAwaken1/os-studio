@@ -65,7 +65,8 @@ def sidecar(mp3_path: str, ext: str) -> str:
 # Other mixes of a song, saved next to it: the AI singer before voice cloning, and the
 # music and voice split apart. The player switches between them with ?v=<key>.
 VERSIONS = {"ai": ".ai.mp3", "inst": ".instrumental.mp3", "vocals": ".vocals.mp3"}
-SIDECARS = (".lrc", ".json", ".abc") + tuple(VERSIONS.values())
+LOSSLESS_VERSIONS = {"": ".flac", "ai": ".ai.flac", "inst": ".instrumental.flac", "vocals": ".vocals.flac"}
+SIDECARS = (".lrc", ".json", ".abc") + tuple(VERSIONS.values()) + tuple(LOSSLESS_VERSIONS.values())
 
 
 def is_version_file(name: str) -> bool:
@@ -78,6 +79,15 @@ def version_path(mp3_path: str, version: str) -> str:
     if ext and os.path.isfile(sidecar(mp3_path, ext)):
         return sidecar(mp3_path, ext)
     return mp3_path
+
+
+def lossless_path(mp3_path: str, version: str = "") -> str | None:
+    """Lossless .flac master for `version` when saved on disk, else None (legacy MP3-only song)."""
+    key = version if version in LOSSLESS_VERSIONS else ""
+    if key and not os.path.isfile(sidecar(mp3_path, VERSIONS[key])):
+        key = ""
+    candidate = sidecar(mp3_path, LOSSLESS_VERSIONS[key])
+    return candidate if os.path.isfile(candidate) else None
 
 
 _VOCAL_PART = re.compile(r"\b(?:vocals?|voices?|singers?|singing|vocalists?|sung|raps?|rapping|rapper|choir|"
@@ -140,6 +150,8 @@ def describe(mp3_path: str) -> dict:
         "has_inst": os.path.isfile(sidecar(mp3_path, ".instrumental.mp3")),
         "has_vocals": os.path.isfile(sidecar(mp3_path, ".vocals.mp3")),
         "has_score": os.path.isfile(sidecar(mp3_path, ".abc")),
+        "has_lossless": os.path.isfile(sidecar(mp3_path, ".flac")),
+        "lossless_versions": [k for k in LOSSLESS_VERSIONS if os.path.isfile(sidecar(mp3_path, LOSSLESS_VERSIONS[k]))],
         "instrumental": bool(meta.get("instrumental")),
         "voice": meta.get("voice") or "",
         "voice_settings": meta.get("voice_settings") if isinstance(meta.get("voice_settings"), dict) else None,
