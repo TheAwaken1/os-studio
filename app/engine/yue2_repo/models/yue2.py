@@ -185,7 +185,7 @@ def generate(pipe, *, style: str, lyrics: str, cot: str = "full", seed: int = 83
              abc_sampling: dict | None = None, semantic_sampling: dict | None = None,
              ode_steps: int | None = None, on_progress=None,
              vae_decode: str = "tiled", vae_tile_frames: int | None = None,
-             on_vae_progress=None):
+             on_vae_progress=None, on_stage=None):
     """生成歌曲，返回 ``SongResult``。``on_progress`` 在每生成一个 token 时回调。
 
     vae_decode: ``tiled``=官方分块解码（显存友好）; ``full``=整曲一次解码
@@ -193,6 +193,7 @@ def generate(pipe, *, style: str, lyrics: str, cot: str = "full", seed: int = 83
     vae_tile_frames: tiled 模式的块大小（latent 帧数）。None=管线默认
     （预算 ≤12GB 为 512，否则 1024）。更小的值峰值显存更低、块数更多。
     on_vae_progress: ``(completed, total)`` 回调，VAE 分块解码每完成一块调用一次。
+    on_stage: ``(label, completed, total, unit)`` 回调，覆盖 Planning/Generating/Synthesizing/Decoding。
     """
     with pipeline_context(pipe) as pipe, runtime_flags():
         _with_ode_steps(pipe, ode_steps)
@@ -200,13 +201,59 @@ def generate(pipe, *, style: str, lyrics: str, cot: str = "full", seed: int = 83
         if vae_tile_frames:
             pipe.vae_core_frames = int(vae_tile_frames)
 
+        orig_decode = pipe.decode
+        orig_status = pipe._status
+        orig_progress = pipe.progress
+
+        if on_stage is not None or on_vae_progress is not None:
+            import contextlib as _cl
+            pipe.progress = True          # 激活官方全流程进度报告（AR tokens / NAR steps / VAE chunks）
+
+            @_cl.contextmanager
+            def hooked_status(label, *, total=None, unit=None):
+                with orig_status(label, total=total, unit=unit) as stage:
+                    if on_stage is not None:
+                        try:
+                            on_stage(label, 0, stage.total, stage.unit)
+                        except Exception:
+                            pass
+                    if label == "Decoding audio" and on_vae_progress is not None:
+                        try:
+                            on_vae_progress(0, stage.total or 1)
+                        except Exception:
+                            pass
+                    orig_update = stage.update
+
+                    def spy_update(completed, total=None):
+                        res = orig_update(completed, total=total)
+                        if on_stage is not None:
+                            try:
+                                on_stage(label, stage.completed, stage.total, stage.unit)
+                            except Exception:
+                                pass
+                        if label == "Decoding audio" and on_vae_progress is not None:
+                            try:
+                                on_vae_progress(stage.completed, stage.total if stage.total is not None else 1)
+                            except Exception:
+                                pass
+                        return res
+
+                    stage.update = spy_update
+                    yield stage
+
+            pipe._status = hooked_status
+
         if vae_decode == "full":
             # pipe.__call__ 的 decode 步骤写死 tiled；这里临时改写该方法走 full，
             # 显存不足时自动回退官方 tiled 路径。
             import torch as _torch
-            orig_decode = pipe.decode
 
             def full_or_fallback(latents, **kw):
+                if on_stage is not None:
+                    try:
+                        on_stage("Decoding audio", 0, 1, "chunks")
+                    except Exception:
+                        pass
                 if on_vae_progress is not None:
                     on_vae_progress(0, 1)
                 try:
@@ -216,75 +263,16 @@ def generate(pipe, *, style: str, lyrics: str, cot: str = "full", seed: int = 83
                           "falling back to tiled decoding")
                     _torch.cuda.empty_cache()
                     result = orig_decode(latents)
+                if on_stage is not None:
+                    try:
+                        on_stage("Decoding audio", 1, 1, "chunks")
+                    except Exception:
+                        pass
                 if on_vae_progress is not None:
                     on_vae_progress(1, 1)
                 return result
 
             pipe.decode = full_or_fallback
-            try:
-                return pipe(style=style, lyrics=lyrics, cot=cot, seed=int(seed),
-                            abc=abc, cfg_scale=cfg_scale,
-                            abc_sampling=abc_sampling, semantic_sampling=semantic_sampling,
-                            cancelled=cancelled, on_token=on_progress)
-            finally:
-                pipe.decode = orig_decode
-                pipe.vae_core_frames = orig_core
-
-        # tiled 路径: 官方 decode() 只有在 pipe.progress=True 时才把每块进度
-        # 传给 Progress 阶段（否则 report=None）。这里临时打开 progress 并包装
-        # _status，把 "Decoding audio" 阶段的 update 转发到 ComfyUI 进度条。
-        if on_vae_progress is not None:
-            import contextlib as _cl
-            orig_decode = pipe.decode
-            orig_status = pipe._status
-            orig_progress = pipe.progress
-
-            def decode_with_progress(latents, **kw):
-                try:
-                    import torch as _torch
-                    z = _torch.as_tensor(latents)
-                    # latents 可能是 [T,64]（decode 内部才转置），统一取 64 通道维
-                    frames = z.shape[0] if z.ndim == 2 and z.shape[1] == 64 else z.shape[-1]
-                    core = int(pipe.vae_core_frames)
-                    total = max(1, (int(frames) + core - 1) // core)
-                except Exception:
-                    total = None
-                on_vae_progress(0, total or 1)
-                pipe.progress = True          # 激活官方 report 闭包
-
-                @_cl.contextmanager
-                def hooked_status(label, *, total=None, unit=None):
-                    with orig_status(label, total=total, unit=unit) as stage:
-                        if label == "Decoding audio":
-                            orig_update = stage.update
-
-                            def spy_update(completed, total=None):
-                                try:
-                                    on_vae_progress(completed, total if total is not None
-                                                    else stage.total)
-                                except Exception:
-                                    pass
-                                return orig_update(completed, total=total)
-
-                            stage.update = spy_update
-                        yield stage
-
-                pipe._status = hooked_status
-                try:
-                    return orig_decode(latents, **kw)
-                finally:
-                    pipe._status = orig_status
-                    pipe.progress = orig_progress
-
-            pipe.decode = decode_with_progress
-            try:
-                return pipe(style=style, lyrics=lyrics, cot=cot, seed=int(seed),
-                            abc=abc, cfg_scale=cfg_scale,
-                            abc_sampling=abc_sampling, semantic_sampling=semantic_sampling,
-                            cancelled=cancelled, on_token=on_progress)
-            finally:
-                pipe.decode = orig_decode
-                pipe.vae_core_frames = orig_core
 
         try:
             return pipe(style=style, lyrics=lyrics, cot=cot, seed=int(seed),
@@ -292,6 +280,9 @@ def generate(pipe, *, style: str, lyrics: str, cot: str = "full", seed: int = 83
                         abc_sampling=abc_sampling, semantic_sampling=semantic_sampling,
                         cancelled=cancelled, on_token=on_progress)
         finally:
+            pipe.decode = orig_decode
+            pipe._status = orig_status
+            pipe.progress = orig_progress
             pipe.vae_core_frames = orig_core
 
 

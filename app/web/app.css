@@ -336,6 +336,11 @@ label input, label select { font-weight: 400; color: var(--text); font-size: 14p
 }
 .steps li.running { color: var(--text); font-weight: 600; }
 .steps li.running::before { border-color: var(--amber); border-top-color: transparent; animation: spin .8s linear infinite; }
+.steps li .step-detail {
+  margin-left: auto; color: var(--amber); font-size: 12.5px; font-weight: 600;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.steps li .step-detail:empty { display: none; }
 
 /* ------------------------------------------------------------ player */
 .player { padding: 0; overflow: hidden; display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; }

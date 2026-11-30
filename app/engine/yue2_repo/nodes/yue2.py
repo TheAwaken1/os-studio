@@ -175,7 +175,7 @@ class YuE2Sampler:
                  semantic_temperature, save_flac, save_abc,
                  vae_decode="tiled", vae_tile_frames=0,
                  abc=None, abort_after_plan=False, sampling_settings=None,
-                 save_artifacts=False):
+                 save_artifacts=False, on_stage=None):
         if vae_decode is False:  # Migrate workflows saved before this option existed.
             vae_decode = "tiled"
         if vae_decode == "auto":
@@ -249,7 +249,8 @@ class YuE2Sampler:
             ode_steps=ode_steps, on_progress=on_token,
             vae_decode=vae_decode,
             vae_tile_frames=int(vae_tile_frames) if vae_tile_frames else None,
-            on_vae_progress=on_vae_progress)
+            on_vae_progress=on_vae_progress,
+            on_stage=on_stage)
 
         out_dir = timestamp_dir("YuE2") if (save_flac or save_abc) else None
         stem = f"{safe_stem(style)}_s{seed}"

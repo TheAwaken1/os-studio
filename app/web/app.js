@@ -691,46 +691,63 @@
     if (guide.ready) $("made").hidden = !guide.made || running;
   }
 
+  function renderProgressSteps(list, steps, prevSig) {
+    const signature = steps.map((s) => s.key + ":" + s.state).join("|");
+    if (signature !== prevSig) {   // rebuilding every poll would restart the spinner
+      list.replaceChildren(...steps.map((s) => {
+        const li = el("li", s.state);
+        li.dataset.key = s.key;
+        li.append(el("span", "step-name", s.label), el("span", "step-detail", ""));
+        return li;
+      }));
+    }
+    for (let i = 0; i < steps.length; i++) {
+      const s = steps[i];
+      const li = list.children[i];
+      const det = li && li.querySelector(".step-detail");
+      if (!det) continue;
+      if (s.state === "running") {
+        det.textContent = s.detail || (s.frac > 0 ? Math.round(s.frac * 100) + "%" : "");
+      } else {
+        det.textContent = "";
+      }
+    }
+    return signature;
+  }
+
   function paintProgress(job) {
     const prog = job.progress || { overall: 0, label: "Starting…", steps: [] };
     const pct = Math.round(prog.overall * 100) + "%";
     if (job.kind === "song") {
       const run = state.takeRun;
-      $("progLabel").textContent = (run && run.total > 1 ? `Take ${run.done + 1} of ${run.total} · ` : "") + (prog.label || "Working…");
+      const baseLabel = (run && run.total > 1 ? `Take ${run.done + 1} of ${run.total} · ` : "") + (prog.label || "Working…");
+      $("progLabel").textContent = prog.detail ? `${baseLabel} · ${prog.detail}` : baseLabel;
       $("progPct").textContent = pct;
       $("progTime").textContent = clock(job.elapsed);
       $("progBar").style.width = pct;
       $("progNote").textContent = prog.note || "You can keep this window in the background.";
       $("progNote").classList.toggle("warn", Boolean(prog.note));
-      const signature = prog.steps.map((s) => s.key + ":" + s.state).join("|");
-      if (signature !== state.stepSignature) {   // rebuilding every poll would restart the spinner
-        state.stepSignature = signature;
-        $("progSteps").replaceChildren(...prog.steps.map((s) => el("li", s.state, s.label)));
-      }
+      state.stepSignature = renderProgressSteps($("progSteps"), prog.steps || [], state.stepSignature);
     } else if (job.kind === "voice") {
-      $("vpLabel").textContent = prog.label || "Working…";
+      $("vpLabel").textContent = prog.detail ? `${prog.label || "Working…"} · ${prog.detail}` : (prog.label || "Working…");
       $("vpPct").textContent = pct;
       $("vpTime").textContent = clock(job.elapsed);
       $("vpBar").style.width = pct;
     } else if (job.kind === "split") {
       $("btnSplit").lastElementChild.textContent = `Splitting… ${pct}`;
     } else if (job.kind === "cover") {
-      $("cpLabel").textContent = prog.label || "Working…";
+      $("cpLabel").textContent = prog.detail ? `${prog.label || "Working…"} · ${prog.detail}` : (prog.label || "Working…");
       $("cpPct").textContent = pct;
       $("cpTime").textContent = clock(job.elapsed);
       $("cpBar").style.width = pct;
     } else if (job.kind === "reclone") {
-      $("rcProgLabel").textContent = prog.label || "Working…";
+      $("rcProgLabel").textContent = prog.detail ? `${prog.label || "Working…"} · ${prog.detail}` : (prog.label || "Working…");
       $("rcProgPct").textContent = pct;
       $("rcProgTime").textContent = clock(job.elapsed);
       $("rcProgBar").style.width = pct;
       $("rcProgNote").textContent = prog.note || "";
       $("rcProgNote").hidden = !prog.note;
-      const sig = prog.steps.map((s) => s.key + ":" + s.state).join("|");
-      if (sig !== state.rcStepSignature) {
-        state.rcStepSignature = sig;
-        $("rcProgSteps").replaceChildren(...prog.steps.map((s) => el("li", s.state, s.label)));
-      }
+      state.rcStepSignature = renderProgressSteps($("rcProgSteps"), prog.steps || [], state.rcStepSignature);
     } else if (job.kind === "style") {
       $("styleAIHint").textContent = `${prog.label || "Starting"}… ${clock(job.elapsed)}`;
     } else if (job.kind === "lyrics") {

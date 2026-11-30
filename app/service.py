@@ -127,7 +127,7 @@ class Reporter:
     def __init__(self, plan):
         self.steps = [{"key": p[0], "label": p[1], "weight": float(p[2]),
                        "eta": float(p[3]) if len(p) > 3 else 0.0,
-                       "state": "pending", "frac": 0.0, "since": 0.0}
+                       "state": "pending", "frac": 0.0, "since": 0.0, "detail": ""}
                       for p in plan]
         self.current = None
         self.note = ""
@@ -143,9 +143,9 @@ class Reporter:
                 if s["key"] == key:
                     break
                 if s["state"] != "skipped":
-                    s["state"], s["frac"] = "done", 1.0
+                    s["state"], s["frac"], s["detail"] = "done", 1.0, ""
             step = self._step(key)
-            step["state"], step["frac"], step["since"] = "running", 0.0, time.time()
+            step["state"], step["frac"], step["since"], step["detail"] = "running", 0.0, time.time(), ""
             self.current, self._bar = key, bar
         print(f"[stage] {step['label']}", flush=True)
 
@@ -159,17 +159,25 @@ class Reporter:
                 step = self._step(self.current)
                 step["frac"] = max(step["frac"], min(1.0, float(value)))
 
+    def detail(self, text: str):
+        with self._lock:
+            if self.current:
+                self._step(self.current)["detail"] = str(text or "")
+
     def on_bar(self, value, total):
         if self._bar is not None:
             self._bar(value, total)
         elif total:
-            self.frac(value / total)
+            f = max(0.0, min(1.0, float(value) / float(total)))
+            self.frac(f)
+            if f > 0:
+                self.detail(f"{round(f * 100)}%")
 
     def finish(self):
         with self._lock:
             for s in self.steps:
                 if s["state"] != "skipped":
-                    s["state"], s["frac"] = "done", 1.0
+                    s["state"], s["frac"], s["detail"] = "done", 1.0, ""
             self.current = None
 
     def snapshot(self):
@@ -189,9 +197,13 @@ class Reporter:
                 "overall": round(done / total, 4),
                 "stage": cur["key"] if cur else None,
                 "label": cur["label"] if cur else "",
+                "detail": cur["detail"] if cur else "",
                 "stage_frac": round(shown(cur), 4) if cur else 0.0,
                 "note": self.note,
-                "steps": [{"key": s["key"], "label": s["label"], "state": s["state"]} for s in live],
+                "steps": [{"key": s["key"], "label": s["label"], "state": s["state"],
+                           "frac": round(shown(s), 4),
+                           "detail": s["detail"] if s["state"] == "running" else ""}
+                          for s in live],
             }
 
 
@@ -615,7 +627,7 @@ def native_generate(pipe: dict, style: str, lyrics: str, seed: int, max_seconds:
     _check()
 
     if on_stage:
-        on_stage("decode")
+        on_stage("synth")
     negative = []                                   # ConditioningZeroOut
     for cond, extra in positive:
         extra = dict(extra)
@@ -630,6 +642,8 @@ def native_generate(pipe: dict, style: str, lyrics: str, seed: int, max_seconds:
     samples = comfy.sample.sample(model, noise, positive=positive, negative=negative,
                                   latent_image=latent, denoise=1.0, seed=seed, **NATIVE_SAMPLER)
     _check()
+    if on_stage:
+        on_stage("decode")
     if getattr(samples, "is_nested", False):
         samples = samples.unbind()[-1]
     wave = vae.decode(samples).movedim(-1, 1)
@@ -950,9 +964,14 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
             raise ValueError(f"The song model '{spec['name']}' is not installed on this PC.")
         size = spec.get("download_gb") or 4
         plan += [("download", f"Downloading the song model ({size:g} GB, once)", 120, 180)]
-    plan += [("load", "Loading the song model", 40, 45),
-            ("compose", "Composing the song", 35),
-            ("decode", "Rendering the audio", 10)]
+    plan += [("load", "Loading the song model", 40, 45)]
+    if kind in ("yue2", "native"):
+        plan += [("compose", "Composing the song", 25),
+                 ("synth", "Synthesizing the sound", 30),
+                 ("decode", "Rendering the audio", 10)]
+    else:
+        plan += [("compose", "Composing the song", 45),
+                 ("decode", "Rendering the audio", 10)]
     if instrumental:
         # YuE2 invents words and sings them even with blank lyrics (checked with Whisper),
         # so the vocals are taken out afterwards; the music-only track transcribes as silence.
@@ -1031,16 +1050,81 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                 sung_lines = [ln for ln in clean_lyrics.splitlines()
                               if ln.strip() and not re.match(r"^\s*(\d+x\s*)?\[.*\]\s*$", ln)]
                 expected_tokens = 6000.0 if instrumental else max(800.0, len(sung_lines) * 105.0)
+                if score:
+                    try:
+                        from song_lrc.song_lrc_node import _parse_abc_structure
+                        parsed_spans, _bpm = _parse_abc_structure(score)
+                        if parsed_spans:
+                            score_sec = parsed_spans[-1][1]
+                            if score_sec >= 15.0:
+                                expected_tokens = max(800.0, min(float(profile["max_tokens"]), score_sec * 25.0))
+                    except Exception:
+                        pass
+                expected_tokens = min(float(profile["max_tokens"]), expected_tokens)
+                planned_abc = [False]
+                last_log = [0.0]
 
-                def bar(value, total):
-                    if total > 512:                      # token bar (abc + semantic)
-                        rep.frac(min(0.97, value / expected_tokens))
-                    else:                                # tiled VAE decode bar
+                def _log_compose(text: str, force: bool = False):
+                    now = time.monotonic()
+                    if force or now - last_log[0] >= 5.0:
+                        last_log[0] = now
+                        print(f"[stage] Composing the song: {text}", flush=True)
+
+                def on_yue2_stage(label, completed, total, unit):
+                    if label == "Planning score":
+                        planned_abc[0] = True
+                        if rep.current != "compose":
+                            rep.start("compose", bar=None)
+                        frac = min(0.20, completed / 1800.0) if completed else 0.0
+                        rep.frac(frac)
+                        if completed:
+                            pct = min(20, round(frac * 100))
+                            rep.detail(f"Planning melody · {pct}% · {completed:,} tokens")
+                            _log_compose(f"{pct}% (planning melody, {completed:,} tokens)")
+                        else:
+                            rep.detail("Planning melody…")
+                    elif label == "Generating song":
+                        if rep.current != "compose":
+                            rep.start("compose", bar=None)
+                        base = 0.20 if planned_abc[0] else 0.0
+                        span = 0.99 - base
+                        frac = min(0.99, base + span * (completed / expected_tokens)) if completed else base
+                        rep.frac(frac)
+                        if completed:
+                            pct = min(99, round(frac * 100))
+                            rep.detail(f"{pct}% · {completed:,} tokens")
+                            _log_compose(f"{pct}% ({completed:,} tokens)")
+                        else:
+                            rep.detail("Starting…")
+                    elif label == "Synthesizing audio":
+                        if rep.current != "synth":
+                            rep.start("synth", bar=None)
+                        if total and total > 0:
+                            frac = min(1.0, completed / total)
+                            rep.frac(frac)
+                            rep.detail(f"{min(100, round(frac * 100))}% · {completed}/{total} steps")
+                        else:
+                            rep.detail("Preparing audio layers…")
+                    elif label == "Loading audio decoder":
                         if rep.current != "decode":
-                            rep.start("decode", bar=bar)
-                        rep.frac(value / max(total, 1.0))
+                            rep.start("decode", bar=None)
+                        rep.detail("Loading decoder…")
+                    elif label == "Decoding audio":
+                        if rep.current != "decode":
+                            rep.start("decode", bar=None)
+                        if total and total > 0:
+                            frac = min(1.0, completed / total)
+                            rep.frac(frac)
+                            rep.detail(f"{min(100, round(frac * 100))}% · {completed}/{total} chunks")
 
-                rep.start("compose", bar=None if kind == "ace15" else bar)   # ACE's own bars aren't YuE2 token counts
+                def step_bar(value, total):
+                    if total and total > 0:
+                        frac = max(0.0, min(1.0, value / total))
+                        rep.frac(frac)
+                        unit = "steps" if total <= 256 else "tokens"
+                        rep.detail(f"{min(100, round(frac * 100))}% · {int(value)}/{int(total)} {unit}")
+
+                rep.start("compose", bar=None if kind == "yue2" else step_bar)
                 if kind == "ace15":
                     (audio, abc_score, info) = ace15_generate(
                         pipe, sung_style, clean_lyrics or "[Instrumental]", seed=seed,
@@ -1049,12 +1133,13 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                 elif kind == "native":
                     (audio, abc_score, info) = native_generate(
                         pipe, sung_style, clean_lyrics, seed=seed, cot=cot, score=score,
-                        max_seconds=profile["max_minutes"] * 60.0)
+                        max_seconds=profile["max_minutes"] * 60.0,
+                        on_stage=lambda k: rep.start(k, bar=step_bar))
                     print(f"[YuE2] {info}", flush=True)
                 else:
                     (audio, abc_score, info) = YuE2Sampler().generate(
                         pipeline=pipe, style=sung_style, lyrics=clean_lyrics, cot=cot,
-                        seed=seed, **dict(sample, abc=score or None))
+                        seed=seed, on_stage=on_yue2_stage, **dict(sample, abc=score or None))
                 _check()
                 duration = _seconds(audio)
                 cut_short = "'semantic': True" in str(info)   # ran into the length ceiling
