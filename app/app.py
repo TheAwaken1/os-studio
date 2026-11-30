@@ -165,6 +165,15 @@ class Engine:
             self.service = service
             self.state = "ready"
             print("[studio] engine ready", flush=True)
+            if sys.platform == "darwin":
+                try:
+                    import torch
+                    gpu = service.gpu_status()
+                    print(f"[studio] macOS system: {gpu.get('name', 'Apple Silicon')} · "
+                          f"{gpu.get('ram_gb', 0)} GB RAM · {gpu.get('total_gb', 0)} GB GPU budget · "
+                          f"PyTorch {torch.__version__}", flush=True)
+                except Exception:
+                    pass
         except Exception as exc:
             traceback.print_exc()
             self.state, self.error = "error", f"{type(exc).__name__}: {exc}"

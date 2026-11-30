@@ -10,7 +10,7 @@ https://github.com/user-attachments/assets/fbbdc2db-596c-4fd4-9fa3-b6920026a5d9
 
 Windows or Linux (NVIDIA 8 GB+) · macOS Apple Silicon (16 GB+ unified memory, **beta**). Write lyrics, create a song, sync lyrics, and re-sing it using a voice you have permission to use.
 
-> **macOS Apple Silicon Beta (`mac-beta` branch):** Install in Pinokio via **Discover → Download from URL** using `https://github.com/TheAwaken1/os-studio` with branch **`mac-beta`**. Requires Apple Silicon (M1 or newer) with **16 GB+ unified memory** (24 GB+ recommended for 6-minute songs; 16 GB Macs default to 3-minute songs and Qwen 2B). If anything misbehaves, run `python ../tools/mac_probe.py` from `app/` (or open Pinokio's terminal / `app/logs/studio.log`) and share the output.
+> **macOS Apple Silicon Beta (`mac-beta` branch):** Install in Pinokio via **Discover → Download from URL** using `https://github.com/TheAwaken1/os-studio` with branch **`mac-beta`**, then click **Install** and **Start**. Requires Apple Silicon (M1 or newer) with **16 GB+ unified memory** (24 GB+ recommended for 6-minute songs; 16 GB Macs default to 3-minute songs and Qwen 2B). If anything goes wrong, just screenshot the Pinokio terminal or share the **Activity** log (`app/logs/studio.log`) — your Mac hardware check is already logged automatically during install and startup.
 
 OS Studio has two modes: **Create** for making music and **Listen** for playing your saved songs. The composer includes a guided lyrics editor, target-length controls, a searchable style library, microphone recording, and saved voice-reference previews. The player supports a continuous queue, shuffle/repeat, a mini-player, and supported phone lock-screen controls.
 

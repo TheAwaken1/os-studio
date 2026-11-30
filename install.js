@@ -48,6 +48,15 @@ module.exports = {
         ]
       }
     },
+    {
+      when: "{{platform === 'darwin'}}",
+      method: "shell.run",
+      params: {
+        path: "app", venv: "env",
+        env: { PYTHONUTF8: "1", PYTORCH_ENABLE_MPS_FALLBACK: "1" },
+        message: ["python ../tools/mac_probe.py"]
+      }
+    },
     // Model download step mirrors prototype/system/examples/mochi/install.js (download after deps).
     // Reuses YuE2 weights already in another Pinokio app; downloads only what is missing.
     {

@@ -52,6 +52,7 @@ class MacSupportTests(unittest.TestCase):
         install = (ROOT / "install.js").read_text(encoding="utf-8")
         self.assertIn("requirements-mac.txt", install)
         self.assertIn(check_driver.MAC_PASS, install)
+        self.assertIn("mac_probe.py", install)
 
         start = (ROOT / "start.js").read_text(encoding="utf-8")
         self.assertIn("PYTORCH_ENABLE_MPS_FALLBACK", start)
