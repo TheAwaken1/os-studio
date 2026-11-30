@@ -1,8 +1,10 @@
-"""Tests for Apple Silicon macOS (MPS) support, hardware gates, and RAM-aware defaults."""
+"""Tests for Apple Silicon macOS (MLX + MPS) support, hardware gates, and RAM-aware defaults."""
 from __future__ import annotations
 
+import ast
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,7 +18,9 @@ for p in (str(APP / "shims"), str(APP / "engine"), str(APP), str(TOOLS)):
 
 import check_driver  # noqa: E402
 import device  # noqa: E402
+import library  # noqa: E402
 import service  # noqa: E402
+import yue2_mlx_worker  # noqa: E402
 from yue2_repo.nodes.yue2 import YuE2Loader  # noqa: E402
 
 
@@ -53,6 +57,7 @@ class MacSupportTests(unittest.TestCase):
         self.assertIn("requirements-mac.txt", install)
         self.assertIn(check_driver.MAC_PASS, install)
         self.assertIn("mac_probe.py", install)
+        self.assertIn("Song model ready", install)
 
         start = (ROOT / "start.js").read_text(encoding="utf-8")
         self.assertIn("PYTORCH_ENABLE_MPS_FALLBACK", start)
@@ -62,6 +67,7 @@ class MacSupportTests(unittest.TestCase):
             ln.split("#", 1)[0].strip() for ln in mac_reqs.splitlines()
             if ln.strip() and not ln.strip().startswith("#")
         )
+        self.assertIn("mlx>=", mac_pkgs)
         self.assertIn("torch==2.10.0", mac_pkgs)
         self.assertNotIn("cu130", mac_pkgs)
         self.assertNotIn("bitsandbytes", mac_pkgs)
@@ -78,23 +84,69 @@ class MacSupportTests(unittest.TestCase):
         self.assertTrue(device.is_oom(RuntimeError("CUDA out of memory")))
         self.assertFalse(device.is_oom(ValueError("bad input")))
 
-        # 16 GB Mac -> ~11.2 GB GPU budget -> low memory profile (3 min), full YuE2 model
+        # 16 GB Mac -> ~11.2 GB GPU budget -> low memory profile (3 min), MLX 4-bit model
         fake_mps_torch = mock.MagicMock()
         fake_mps_torch.cuda.is_available.return_value = False
         fake_mps_torch.backends.mps.is_available.return_value = True
         fake_mps_torch.backends.mps.is_built.return_value = True
 
         with mock.patch.dict(sys.modules, {"torch": fake_mps_torch}), \
-             mock.patch.object(device, "total_gpu_gb", return_value=11.2):
+             mock.patch.object(device, "total_gpu_gb", return_value=11.2), \
+             mock.patch.object(device, "system_ram_gb", return_value=16.0), \
+             mock.patch.object(library, "mlx_song_model_installed", return_value=False):
             self.assertEqual(device.device_type(), "mps")
             self.assertEqual(service.resolve_memory("auto"), "low")
-            self.assertEqual(service.resolve_song_model("auto"), "full")
+            self.assertEqual(service.resolve_song_model("auto"), "mlx-4bit")
 
-        # 24 GB Mac -> ~16.8 GB GPU budget -> standard memory profile (6 min)
+        # 64 GB Mac -> standard memory profile (6 min), MLX 8-bit model
         with mock.patch.dict(sys.modules, {"torch": fake_mps_torch}), \
-             mock.patch.object(device, "total_gpu_gb", return_value=16.8):
+             mock.patch.object(device, "total_gpu_gb", return_value=44.8), \
+             mock.patch.object(device, "system_ram_gb", return_value=64.0), \
+             mock.patch.object(library, "mlx_song_model_installed", return_value=False):
             self.assertEqual(service.resolve_memory("auto"), "standard")
-            self.assertEqual(service.resolve_song_model("auto"), "full")
+            self.assertEqual(service.resolve_song_model("auto"), "mlx-8bit")
+
+    def test_mlx_memory_limits_and_worker_syntax(self):
+        src = (APP / "engine" / "yue2_mlx_worker.py").read_text(encoding="utf-8")
+        ast.parse(src)
+        lim16 = yue2_mlx_worker.memory_limits(16.0)
+        lim64 = yue2_mlx_worker.memory_limits(64.0)
+        self.assertEqual(lim16["vae_tile_frames"], 512)
+        self.assertEqual(lim64["vae_tile_frames"], 1024)
+        self.assertLess(lim16["memory_limit_bytes"], 10 * 1024 ** 3)
+        self.assertLessEqual(lim64["memory_limit_bytes"], 28 * 1024 ** 3)
+
+    def test_mlx_generate_subprocess_progress_and_audio_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_worker = Path(tmp) / "fake_worker.py"
+            fake_worker.write_text(
+                "import json, sys, numpy as np, soundfile as sf\n"
+                "req = json.loads(open(sys.argv[1], encoding='utf-8').read())\n"
+                "print('OS_STUDIO_PROGRESS:' + json.dumps({'label': 'Loading model', 'completed': 0, 'total': 0, 'unit': ''}), flush=True)\n"
+                "print('OS_STUDIO_PROGRESS:' + json.dumps({'label': 'Generating song', 'completed': 100, 'total': 4500, 'unit': 'tokens'}), flush=True)\n"
+                "print('OS_STUDIO_PROGRESS:' + json.dumps({'label': 'Synthesizing audio', 'completed': 16, 'total': 32, 'unit': 'steps'}), flush=True)\n"
+                "print('OS_STUDIO_PROGRESS:' + json.dumps({'label': 'Decoding audio', 'completed': 1, 'total': 1, 'unit': 'chunks'}), flush=True)\n"
+                "audio = np.zeros((4800, 2), dtype=np.float32)\n"
+                "sf.write(req['out_wav'], audio, 48000, subtype='FLOAT')\n"
+                "open(req['out_json'], 'w', encoding='utf-8').write(json.dumps({'abc': 'X:1\\nK:C\\nCDEF|', 'sample_rate': 48000, 'info': '0.1s @48000Hz | YuE2-3B-MLX (8bit) | truncated={\\'semantic\\': False}'}))\n",
+                encoding="utf-8",
+            )
+            stages = []
+            loaded = []
+            service._cancel.clear()
+            audio, abc, info = service.mlx_generate(
+                variant="8bit", style="English, pop", lyrics="[verse]\nhello",
+                seed=42, cot="off",
+                on_load=lambda: loaded.append(True),
+                on_stage=lambda *a: stages.append(a),
+                worker_script=str(fake_worker),
+            )
+            self.assertEqual(loaded, [True])
+            self.assertEqual([s[0] for s in stages], ["Generating song", "Synthesizing audio", "Decoding audio"])
+            self.assertEqual(audio["sample_rate"], 48000)
+            self.assertEqual(tuple(audio["waveform"].shape), (1, 2, 4800))
+            self.assertIn("K:C", abc)
+            self.assertIn("YuE2-3B-MLX", info)
 
 
 if __name__ == "__main__":

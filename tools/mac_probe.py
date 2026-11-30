@@ -35,6 +35,16 @@ def main() -> int:
     print(f"RAM      : {device.system_ram_gb():.1f} GiB total | {device.available_ram_gb():.1f} GiB available", flush=True)
     print(f"GPU cap  : {device.total_gpu_gb():.1f} GiB usable budget", flush=True)
 
+    try:
+        import mlx.core as mx
+        metal_ok = mx.metal.is_available() if hasattr(mx, "metal") and hasattr(mx.metal, "is_available") else True
+        a = mx.random.normal((64, 64))
+        b = a @ a.T
+        mx.eval(b)
+        print(f"MLX      : {getattr(mx, '__version__', 'installed')} | Metal: {'OK' if metal_ok else 'UNAVAILABLE'} | matmul: OK", flush=True)
+    except Exception as exc:
+        print(f"MLX      : FAILED ({exc})", flush=True)
+
     if device.is_mps():
         for dtype_name, dt in (("float32", torch.float32), ("float16", torch.float16), ("bfloat16", torch.bfloat16)):
             try:

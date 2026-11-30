@@ -98,13 +98,14 @@ def resolve_memory(mode: str = "auto") -> str:
 
 
 def resolve_song_model(model: str = "auto") -> str:
-    """'auto' = the full model on big cards and Apple Silicon Macs (native MPS),
-    the small INT8 file on small NVIDIA cards (when it is installed)."""
+    """'auto' = native MLX quantized model on Apple Silicon Macs (avoids PyTorch MPS
+    memory blowup), the full model on big NVIDIA cards, or the small INT8 file on
+    smaller NVIDIA cards."""
     if model and model != "auto":
         library.get_song_model(model)                 # raises on unknown ids
         return model
-    if _device.is_mps():
-        return "full"
+    if sys.platform == "darwin" or _device.is_mps():
+        return library.pick_mac_song_model(_device.system_ram_gb())
     total_gb = _device.total_gpu_gb() if _device.is_cuda() else 99.0
     return library.pick_song_model(total_gb)
 
@@ -113,6 +114,27 @@ _run_lock = threading.Lock()      # one GPU job at a time
 _cancel = threading.Event()
 _lyrics_model = None
 _lyrics_writer = None             # id of the writer currently on the GPU
+_mlx_proc = None
+_mlx_proc_lock = threading.Lock()
+
+
+def _kill_mlx_proc() -> None:
+    """Terminate an active MLX worker subprocess so macOS reclaims Metal RAM at once."""
+    global _mlx_proc
+    with _mlx_proc_lock:
+        proc = _mlx_proc
+        _mlx_proc = None
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+            proc.wait(timeout=5)
+    except Exception:
+        pass
 
 
 class Cancelled(RuntimeError):
@@ -229,6 +251,7 @@ bootstrap.set_progress_hook(_progress_hook)
 def cancel():
     import comfy.model_management as mm
     _cancel.set()
+    _kill_mlx_proc()
     mm.interrupt_current_processing(True)
 
 
@@ -255,7 +278,7 @@ def _release_after_cancel(exc: BaseException) -> None:
         seen.add(id(exc))
         traceback.clear_frames(exc.__traceback__)
         exc = exc.__context__
-    for release in (_drop_lyrics_model, _drop_yue2, _drop_native, _park_voice_models,
+    for release in (_kill_mlx_proc, _drop_lyrics_model, _drop_yue2, _drop_native, _park_voice_models,
                     mm.unload_all_models, mm.cleanup_models, mm.soft_empty_cache):
         try:
             release()
@@ -277,7 +300,7 @@ def _release_after_oom(exc: BaseException) -> None:
         seen.add(id(cur))
         traceback.clear_frames(cur.__traceback__)
         cur = cur.__context__
-    for release in (_drop_lyrics_model, _drop_sheetsage, _drop_yue2, _drop_native, _park_voice_models,
+    for release in (_kill_mlx_proc, _drop_lyrics_model, _drop_sheetsage, _drop_yue2, _drop_native, _park_voice_models,
                     mm.unload_all_models, mm.cleanup_models, mm.soft_empty_cache):
         try:
             release()
@@ -933,6 +956,125 @@ def _clone_and_mix(audio: dict, voice: str, settings: dict, rep, stem_cache_key:
     return final, vocals_sidecar, music, all_vocals, semitones, sep_info
 
 
+def mlx_generate(variant: str, style: str, lyrics: str, seed: int, cot: str = "off",
+                 score: str = "", sample: dict | None = None, on_stage=None,
+                 on_load=None, worker_script: str | None = None):
+    """Run YuE2-3B natively on Apple Silicon MLX inside an isolated subprocess.
+
+    Running in a child process guarantees 100% of Metal unified memory is reclaimed
+    by macOS as soon as the song finishes or the user presses Cancel.
+    """
+    global _mlx_proc
+    import collections
+    import json
+    import subprocess
+    import tempfile
+    import soundfile as sf
+    import torch
+
+    worker = worker_script or os.path.join(APP_ROOT, "engine", "yue2_mlx_worker.py")
+    if not os.path.isfile(worker):
+        raise FileNotFoundError(f"MLX worker script is missing: {worker}")
+    sample_cfg = dict(YUE2_SAMPLE)
+    if sample:
+        sample_cfg.update(sample)
+    prefix = "OS_STUDIO_PROGRESS:"
+    tail: collections.deque[str] = collections.deque(maxlen=25)
+
+    with tempfile.TemporaryDirectory(prefix="os_studio_mlx_") as tmp:
+        req_path = os.path.join(tmp, "request.json")
+        out_wav = os.path.join(tmp, "song.wav")
+        out_json = os.path.join(tmp, "result.json")
+        req = {
+            "mlx_root": library.mlx_root(),
+            "variant": variant,
+            "style": style,
+            "lyrics": lyrics,
+            "cot": cot,
+            "abc": score or None,
+            "seed": int(seed),
+            "cfg_scale": sample_cfg.get("cfg_scale", -1),
+            "ode_steps": int(sample_cfg.get("ode_steps", 32)),
+            "abc_max_tokens": int(sample_cfg.get("abc_max_tokens", 4096)),
+            "semantic_max_tokens": int(sample_cfg.get("semantic_max_tokens", 9000)),
+            "abc_temperature": float(sample_cfg.get("abc_temperature", 0.7)),
+            "semantic_temperature": float(sample_cfg.get("semantic_temperature", 1.0)),
+            "ram_gb": float(_device.system_ram_gb() or 24.0),
+            "out_wav": out_wav,
+            "out_json": out_json,
+        }
+        with open(req_path, "w", encoding="utf-8") as fh:
+            json.dump(req, fh, ensure_ascii=False)
+
+        env = dict(os.environ, PYTHONUTF8="1", PYTHONUNBUFFERED="1")
+        proc = subprocess.Popen(
+            [sys.executable, "-u", worker, req_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            env=env,
+        )
+        with _mlx_proc_lock:
+            _mlx_proc = proc
+        try:
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                line = raw.rstrip("\r\n")
+                if not line:
+                    continue
+                if line.startswith(prefix):
+                    try:
+                        ev = json.loads(line[len(prefix):])
+                        label = str(ev.get("label") or "")
+                        if label == "Loading model":
+                            if on_load:
+                                on_load()
+                        elif on_stage:
+                            on_stage(label, int(ev.get("completed") or 0),
+                                     int(ev.get("total") or 0), str(ev.get("unit") or ""))
+                    except Exception:
+                        pass
+                else:
+                    tail.append(line)
+                    print(line, flush=True)
+                if _cancel.is_set():
+                    _kill_mlx_proc()
+                    raise Cancelled("Cancelled")
+            rc = proc.wait()
+        finally:
+            with _mlx_proc_lock:
+                if _mlx_proc is proc:
+                    _mlx_proc = None
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+
+        if _cancel.is_set():
+            raise Cancelled("Cancelled")
+        if rc != 0:
+            err_detail = "\n".join(list(tail)[-6:])
+            raise RuntimeError(f"YuE2 MLX worker exited with code {rc}." + (f"\n{err_detail}" if err_detail else ""))
+        if not os.path.isfile(out_wav) or not os.path.isfile(out_json):
+            raise RuntimeError("YuE2 MLX worker finished without writing audio output.")
+
+        with open(out_json, encoding="utf-8") as fh:
+            meta = json.load(fh)
+        data, rate = sf.read(out_wav, dtype="float32", always_2d=True)
+        wave = torch.from_numpy(data.T.copy()).unsqueeze(0)
+        return {"waveform": wave, "sample_rate": int(rate)}, str(meta.get("abc") or ""), str(meta.get("info") or "")
+
+
 def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
               voice: str = "", title: str = "", idea: str = "", memory: str = "auto",
               model: str = "auto", singer: str = "", instrumental: bool = False,
@@ -975,7 +1117,7 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
         size = spec.get("download_gb") or 4
         plan += [("download", f"Downloading the song model ({size:g} GB, once)", 120, 180)]
     plan += [("load", "Loading the song model", 40, 45)]
-    if kind in ("yue2", "native"):
+    if kind in ("yue2", "native", "mlx"):
         plan += [("compose", "Composing the song", 25),
                  ("synth", "Synthesizing the sound", 30),
                  ("decode", "Rendering the audio", 10)]
@@ -1020,7 +1162,14 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
 
                 # The song model gets the whole card, like in the workflow.
                 _make_room(99.0, keep="yue2")
-                if kind != "yue2":
+                if kind == "mlx":
+                    _drop_yue2()
+                    _drop_native()
+                    _drop_lyrics_model()
+                    _drop_sheetsage()
+                    _park_voice_models()
+                    _flush()
+                elif kind != "yue2":
                     _drop_yue2()                         # only one song model in memory
                 else:
                     _drop_native()
@@ -1029,7 +1178,14 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                                 f"the song model wants {needs_gb:.0f}). This song will be slow — "
                                 "close ComfyUI, games or video tabs next time.")
                     print(f"[studio] WARNING: {rep.note}", flush=True)
-                if kind == "ace15":
+                pipe = None
+                if kind == "mlx":
+                    if not spec["installed"]:
+                        rep.start("download")
+                        library.download_mlx_song_model(spec["variant"])
+                        _check()
+                    rep.start("load")
+                elif kind == "ace15":
                     if not spec["installed"]:
                         rep.start("download")
                         library.download_ace15()
@@ -1134,22 +1290,30 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                         unit = "steps" if total <= 256 else "tokens"
                         rep.detail(f"{min(100, round(frac * 100))}% · {int(value)}/{int(total)} {unit}")
 
-                rep.start("compose", bar=None if kind == "yue2" else step_bar)
-                if kind == "ace15":
-                    (audio, abc_score, info) = ace15_generate(
-                        pipe, sung_style, clean_lyrics or "[Instrumental]", seed=seed,
-                        seconds=120.0 if instrumental else ace15_seconds(clean_lyrics, profile["max_minutes"] * 60.0))
-                    print(f"[ACE-Step] {info}", flush=True)
-                elif kind == "native":
-                    (audio, abc_score, info) = native_generate(
-                        pipe, sung_style, clean_lyrics, seed=seed, cot=cot, score=score,
-                        max_seconds=profile["max_minutes"] * 60.0,
-                        on_stage=lambda k: rep.start(k, bar=step_bar))
-                    print(f"[YuE2] {info}", flush=True)
+                if kind == "mlx":
+                    (audio, abc_score, info) = mlx_generate(
+                        variant=spec["variant"], style=sung_style, lyrics=clean_lyrics,
+                        seed=seed, cot=cot, score=score, sample=sample,
+                        on_stage=on_yue2_stage,
+                        on_load=lambda: rep.start("load") if rep.current != "load" else None)
+                    print(f"[YuE2-MLX] {info}", flush=True)
                 else:
-                    (audio, abc_score, info) = YuE2Sampler().generate(
-                        pipeline=pipe, style=sung_style, lyrics=clean_lyrics, cot=cot,
-                        seed=seed, on_stage=on_yue2_stage, **dict(sample, abc=score or None))
+                    rep.start("compose", bar=None if kind == "yue2" else step_bar)
+                    if kind == "ace15":
+                        (audio, abc_score, info) = ace15_generate(
+                            pipe, sung_style, clean_lyrics or "[Instrumental]", seed=seed,
+                            seconds=120.0 if instrumental else ace15_seconds(clean_lyrics, profile["max_minutes"] * 60.0))
+                        print(f"[ACE-Step] {info}", flush=True)
+                    elif kind == "native":
+                        (audio, abc_score, info) = native_generate(
+                            pipe, sung_style, clean_lyrics, seed=seed, cot=cot, score=score,
+                            max_seconds=profile["max_minutes"] * 60.0,
+                            on_stage=lambda k: rep.start(k, bar=step_bar))
+                        print(f"[YuE2] {info}", flush=True)
+                    else:
+                        (audio, abc_score, info) = YuE2Sampler().generate(
+                            pipeline=pipe, style=sung_style, lyrics=clean_lyrics, cot=cot,
+                            seed=seed, on_stage=on_yue2_stage, **dict(sample, abc=score or None))
                 _check()
                 duration = _seconds(audio)
                 cut_short = "'semantic': True" in str(info)   # ran into the length ceiling

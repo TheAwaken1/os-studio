@@ -18,6 +18,7 @@ uvicorn==0.54.0
 pydantic==2.11.10
 
 # --- models and engine
+mlx>=0.25.0,<1                 # native Apple Silicon Metal engine for quantized YuE2-3B
 numpy==2.2.6
 transformers==4.57.6
 huggingface_hub==0.36.2        # transformers 4.57 needs < 1.0

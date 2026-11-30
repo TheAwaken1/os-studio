@@ -388,7 +388,8 @@ def state():
         "default_structure": library.DEFAULT_STRUCTURE,
         "default_lines": library.DEFAULT_LINES,
         "seconds_per_line": library.SECONDS_PER_LINE,
-        "auto_song_model": "full" if sys.platform == "darwin" else library.pick_song_model((_gpu() or {}).get("total_gb") or 99.0),
+        "auto_song_model": (library.pick_mac_song_model() if sys.platform == "darwin"
+                            else library.pick_song_model((_gpu() or {}).get("total_gb") or 99.0)),
         "models": library.model_check(),
         "songs_dir": library.OUTPUT_DIR,
     }

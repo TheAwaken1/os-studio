@@ -59,12 +59,17 @@ module.exports = {
     },
     // Model download step mirrors prototype/system/examples/mochi/install.js (download after deps).
     // Reuses YuE2 weights already in another Pinokio app; downloads only what is missing.
+    // Pattern capture with kill: true mirrors PINOKIO.md (shell.run -> on -> kill) so tqdm
+    // progress bars on stderr can never prevent Pinokio from detecting completion.
     {
       method: "shell.run",
       params: {
         path: "app", venv: "env",
         env: { PYTHONUTF8: "1" },
-        message: ["python ../tools/download_models.py"]
+        message: ["python ../tools/download_models.py"],
+        on: [
+          { event: "/Song model ready/", kill: true }
+        ]
       }
     }
   ]
