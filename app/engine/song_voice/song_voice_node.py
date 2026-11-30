@@ -568,7 +568,8 @@ class SeedVC:
             chunk = cond[:, done:done + window]
             last = done + window >= total
             joined = torch.cat([prompt, chunk], dim=1)
-            with torch.autocast(device_type=device.type, dtype=torch.float16 if fp16 else torch.float32):
+            use_amp = device.type == "cuda" and bool(fp16)
+            with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
                 out = self.model.cfm.inference(joined, torch.LongTensor([joined.size(1)]).to(device),
                                                mel2, style, None, steps, inference_cfg_rate=cfg_rate)
                 out = out[:, :, mel2.size(-1):]
@@ -594,6 +595,11 @@ def _free_vram_for(need_gb):
     that keep their own cache outside ComfyUI (ComfyUI-YuE2's legacy pipeline)
     are closed, but only if that is still not enough -- they reload next run."""
     if not torch.cuda.is_available():
+        if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            mm.unload_all_models()
+            mm.soft_empty_cache()
+            if hasattr(torch.mps, "empty_cache"):
+                torch.mps.empty_cache()
         return
     free = lambda: torch.cuda.mem_get_info()[0] / 2**30
     if free() >= need_gb:

@@ -1,23 +1,26 @@
-"""Stop the install early when the NVIDIA driver is too old for CUDA 13.
+"""Stop the install early when the hardware cannot run OS Studio.
 
-OS Studio's PyTorch build (torch 2.10 + CUDA 13.0) covers RTX 20, 30, 40 and 50
-series cards, but CUDA 13 only runs on NVIDIA driver 580 or newer. With an older
-driver the install would succeed and every song would then fail with a cryptic
-CUDA error, so check first, before the multi-GB PyTorch download.
+- Windows / Linux: OS Studio's PyTorch build (torch 2.10 + CUDA 13.0) covers
+  RTX 20, 30, 40 and 50 series cards, requiring NVIDIA driver 580 or newer.
+- macOS (beta): requires Apple Silicon (arm64, M1 or newer) with at least
+  16 GB of unified memory. Intel Macs are rejected before downloading models.
 
-install.js watches for the two marker lines printed below.
+install.js watches for the marker lines printed below.
 """
 from __future__ import annotations
 
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
 
 MIN_DRIVER = 580
+MIN_MAC_RAM_GB = 15.0   # 16 GB Macs report ~16.0 GiB (allow slight rounding margin)
 FAIL = "OS Studio can't install:"
 PASS = "NVIDIA driver check passed"
+MAC_PASS = "Apple Silicon check passed"
 
 
 def find_nvidia_smi() -> str | None:
@@ -59,6 +62,36 @@ def check(version_text: str | None) -> tuple[bool, str]:
     return True, f"{PASS}: driver {version_text.strip()} (needs {MIN_DRIVER}+)"
 
 
+def read_mac_ram_gb() -> float | None:
+    try:
+        out = subprocess.run(["sysctl", "-n", "hw.memsize"],
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+        if out.isdigit():
+            return int(out) / (2 ** 30)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and size > 0:
+            return (pages * size) / (2 ** 30)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
+
+
+def check_mac(machine: str, ram_gb: float | None) -> tuple[bool, str]:
+    arch = (machine or "").strip().lower()
+    if arch not in ("arm64", "aarch64"):
+        return False, (f"{FAIL} Intel Macs ({machine or 'x86_64'}) are not supported. "
+                       "OS Studio on macOS requires an Apple Silicon Mac (M1 or newer) with 16 GB+ unified memory.")
+    if ram_gb is not None and ram_gb < MIN_MAC_RAM_GB:
+        return False, (f"{FAIL} OS Studio needs at least 16 GB of unified memory on Apple Silicon "
+                       f"(detected {ram_gb:.0f} GB).")
+    mem_note = f"{ram_gb:.0f} GB unified memory" if ram_gb is not None else "unified memory"
+    return True, f"{MAC_PASS}: Apple Silicon ({machine}), {mem_note} (macOS beta)"
+
+
 def read_driver() -> str | None:
     smi = find_nvidia_smi()
     if not smi:
@@ -73,7 +106,10 @@ def read_driver() -> str | None:
 
 
 def main() -> int:
-    ok, message = check(read_driver())
+    if sys.platform == "darwin":
+        ok, message = check_mac(platform.machine(), read_mac_ram_gb())
+    else:
+        ok, message = check(read_driver())
     print(message, flush=True)
     return 0 if ok else 1
 

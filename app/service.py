@@ -31,6 +31,7 @@ APP_ROOT = bootstrap.APP_ROOT
 if APP_ROOT not in sys.path:
     sys.path.insert(0, APP_ROOT)
 
+import device as _device  # noqa: E402  (CUDA / Apple Silicon MPS helpers)
 import library  # noqa: E402  (needs APP_ROOT on sys.path)
 
 # The lyrics writer's instructions are built per song from the structure the
@@ -82,25 +83,29 @@ YUE2_MEMORY = {
 
 
 def resolve_memory(mode: str = "auto") -> str:
-    """'auto' picks the low-memory profile on cards under 14 GB."""
+    """'auto' picks the low-memory profile on GPUs under 14 GB (including 16 GB Macs)."""
     if mode in YUE2_MEMORY:
         return mode
     import torch
-    if torch.cuda.is_available():
+    if getattr(getattr(torch, "cuda", None), "is_available", lambda: False)():
         total_gb = torch.cuda.get_device_properties(0).total_memory / 2**30
         return "low" if total_gb < 14 else "standard"
+    mps = getattr(getattr(torch, "backends", None), "mps", None)
+    if mps is not None and mps.is_available():
+        import device as _dev
+        return "low" if _dev.total_gpu_gb() < 14 else "standard"
     return "standard"
 
+
 def resolve_song_model(model: str = "auto") -> str:
-    """'auto' = the full model on big cards, the small INT8 file on small ones
-    (when it is installed)."""
+    """'auto' = the full model on big cards and Apple Silicon Macs (native MPS),
+    the small INT8 file on small NVIDIA cards (when it is installed)."""
     if model and model != "auto":
         library.get_song_model(model)                 # raises on unknown ids
         return model
-    import torch
-    total_gb = 99.0
-    if torch.cuda.is_available():
-        total_gb = torch.cuda.get_device_properties(0).total_memory / 2**30
+    if _device.is_mps():
+        return "full"
+    total_gb = _device.total_gpu_gb() if _device.is_cuda() else 99.0
     return library.pick_song_model(total_gb)
 
 
@@ -261,9 +266,9 @@ def _release_after_cancel(exc: BaseException) -> None:
 
 
 def _release_after_oom(exc: BaseException) -> None:
-    """When CUDA runs out of memory, clear traceback frames holding half-loaded models
-    and unload every model so VRAM is returned immediately instead of staying leaked."""
-    if not ("out of memory" in str(exc).lower() or type(exc).__name__ == "OutOfMemoryError"):
+    """When GPU runs out of memory (CUDA or MPS), clear traceback frames holding
+    half-loaded models and unload every model so memory is returned immediately."""
+    if not _device.is_oom(exc):
         return
     import comfy.model_management as mm
     seen = set()
@@ -284,17 +289,11 @@ def _release_after_oom(exc: BaseException) -> None:
 
 # ------------------------------------------------------------------ VRAM
 def _free_gb() -> float:
-    import torch
-    if not torch.cuda.is_available():
-        return 99.0
-    return torch.cuda.mem_get_info()[0] / 2**30
+    return _device.free_gpu_gb()
 
 
 def _flush():
-    import torch
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    _device.empty_cache()
 
 
 def _drop_lyrics_model():
@@ -369,12 +368,7 @@ def _make_room(need_gb: float, keep: str):
 
 
 def gpu_status() -> dict:
-    import torch
-    if not torch.cuda.is_available():
-        return {"available": False}
-    free, total = torch.cuda.mem_get_info()
-    return {"available": True, "name": torch.cuda.get_device_name(0),
-            "total_gb": round(total / 2**30, 1), "used_gb": round((total - free) / 2**30, 1)}
+    return _device.gpu_status()
 
 
 # ------------------------------------------------------------------ lyrics
@@ -397,6 +391,13 @@ def _load_lyrics_model(writer: dict, rep):
     import torch
     from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
+    dev = _device.device_type()
+    use_quant = writer["bits"] != 16 and _device.bitsandbytes_available()
+    if writer["bits"] != 16 and not use_quant:
+        fallback_id = "qwen2b" if _device.total_gpu_gb() < 14 else "qwen4b"
+        print(f"[studio] bitsandbytes unavailable on {dev}; using '{fallback_id}' in bfloat16", flush=True)
+        writer = library.get_writer(fallback_id)
+
     path = library.writer_dir(writer)
     if not library.writer_installed(writer):
         rep.start("download")
@@ -409,9 +410,9 @@ def _load_lyrics_model(writer: dict, rep):
 
     rep.start("load")
     _make_room(writer["vram_gb"] + 1.0, keep="lyrics")
-    if writer["bits"] == 16:
+    if not use_quant:
         model = Qwen3VLForConditionalGeneration.from_pretrained(path, dtype=torch.bfloat16)
-        model.to("cuda")
+        model.to(dev)
     else:
         from transformers import BitsAndBytesConfig
         if writer["bits"] == 8:
@@ -425,8 +426,8 @@ def _load_lyrics_model(writer: dict, rep):
     model.eval()
     model.processor = AutoProcessor.from_pretrained(path)
     _lyrics_model, _lyrics_writer = model, writer["id"]
-    print(f"[studio] lyrics writer '{writer['id']}' loaded "
-          f"({torch.cuda.memory_allocated() / 2**30:.1f} GiB)", flush=True)
+    print(f"[studio] lyrics writer '{writer['id']}' loaded on {dev} "
+          f"({_device.allocated_gb():.1f} GiB)", flush=True)
 
 
 def write_lyrics(idea: str, on_text=None, writer: str = "", structure=None, lines=None,
@@ -471,7 +472,10 @@ def write_lyrics(idea: str, on_text=None, writer: str = "", structure=None, line
             chat = [{"role": "system", "content": system_prompt},
                     {"role": "user", "content": idea}]
             prompt = proc.apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
-            inputs = proc(text=[prompt], return_tensors="pt").to("cuda")
+            dev = ("cuda" if getattr(getattr(torch, "cuda", None), "is_available", lambda: False)()
+                   else "mps" if getattr(getattr(getattr(torch, "backends", None), "mps", None), "is_available", lambda: False)()
+                   else "cpu")
+            inputs = proc(text=[prompt], return_tensors="pt").to(dev)
             pieces: list[str] = []
 
             class Live(TextStreamer):
@@ -536,7 +540,10 @@ def write_style(idea: str, engine: str = "yue2", writer: str = "") -> dict:
             chat = [{"role": "system", "content": library.style_writer_prompt(engine)},
                     {"role": "user", "content": idea}]
             prompt = proc.apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
-            inputs = proc(text=[prompt], return_tensors="pt").to("cuda")
+            dev = ("cuda" if getattr(getattr(torch, "cuda", None), "is_available", lambda: False)()
+                   else "mps" if getattr(getattr(getattr(torch, "backends", None), "mps", None), "is_available", lambda: False)()
+                   else "cpu")
+            inputs = proc(text=[prompt], return_tensors="pt").to(dev)
 
             class Stop(StoppingCriteria):
                 def __call__(self, input_ids, scores, **kwargs):
@@ -753,7 +760,10 @@ def _ensure_yue2(rep):
         rep.skip("load")
     else:
         rep.start("load")
-    (pipe,) = YuE2Loader().load(**YUE2_LOAD)
+    load_cfg = dict(YUE2_LOAD, device=_device.device_type())
+    if _device.is_mps():
+        load_cfg["memory_budget_gib"] = max(8, min(32, int(_device.total_gpu_gb())))
+    (pipe,) = YuE2Loader().load(**load_cfg)
     return pipe
 
 
@@ -1283,7 +1293,9 @@ def _write_down_lyrics(vocals) -> list:
     from transformers import pipeline
     wave = vocals["waveform"][0].float().mean(dim=0)
     wave = torchaudio.functional.resample(wave, vocals["sample_rate"], 16000).numpy()
-    asr = pipeline("automatic-speech-recognition", model=WHISPER_ID, device=0, dtype=torch.float16)
+    asr_dev = 0 if _device.is_cuda() else ("mps" if _device.is_mps() else -1)
+    asr_dtype = torch.float16 if _device.is_gpu() else torch.float32
+    asr = pipeline("automatic-speech-recognition", model=WHISPER_ID, device=asr_dev, dtype=asr_dtype)
     word_level = True
     try:
         try:
@@ -1291,7 +1303,9 @@ def _write_down_lyrics(vocals) -> list:
             # (batch_size=4 allocates ~10 GiB of attention matrices and OOMs on 8-12 GB cards).
             out = asr(wave.copy(), chunk_length_s=30, batch_size=1, return_timestamps="word",
                       generate_kwargs={"task": "transcribe"})
-        except torch.OutOfMemoryError as oom:
+        except Exception as oom:
+            if not _device.is_oom(oom):
+                raise
             traceback.clear_frames(oom.__traceback__)
             _flush()
             word_level = False

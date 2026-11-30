@@ -95,7 +95,8 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 
 def _apply_rotary_emb(freqs: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-    with torch.amp.autocast("cuda", enabled=False):
+    amp_dev = t.device.type if t.device.type in ("cuda", "cpu", "mps") else "cpu"
+    with torch.amp.autocast(amp_dev, enabled=False):
         dtype = t.dtype
         t_f = t.float()
         freqs_f = freqs.float()
@@ -118,7 +119,8 @@ class RotaryEmbedding(nn.Module):
     def rotate_queries_or_keys(self, t: torch.Tensor) -> torch.Tensor:
         seq_len = t.shape[-2]
         seq = torch.arange(seq_len, device=t.device, dtype=self.freqs.dtype)
-        with torch.amp.autocast("cuda", enabled=False):
+        amp_dev = t.device.type if t.device.type in ("cuda", "cpu", "mps") else "cpu"
+        with torch.amp.autocast(amp_dev, enabled=False):
             freqs = einsum("n, f -> n f", seq, self.freqs.float())
             freqs = repeat(freqs, "n f -> n (f r)", r=2)
         return _apply_rotary_emb(freqs, t)

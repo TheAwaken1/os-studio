@@ -34,7 +34,7 @@ class YuE2Loader:
             "required": {
                 "model": (models, {"tooltip": "Model folder under models/YuE2/."}),
                 "vae": (vae_options(), {"tooltip": "Audio decoder. Use YuE2-Vae for listening quality or legacy for benchmark reproduction."}),
-                "device": (["cuda", "cpu"],),
+                "device": (["cuda", "mps", "cpu"],),
                 "memory_budget_gib": ("INT", {"default": 24, "min": 6, "max": 96, "step": 1,
                     "tooltip": "VRAM budget. Keep 24 GiB for a 24 GB GPU."}),
                 "offload_ar": ("BOOLEAN", {"default": False,

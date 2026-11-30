@@ -21,8 +21,8 @@ module.exports = {
       method: "shell.run",
       params: { message: ["uv venv --python 3.10 app/env"] }
     },
-    // CUDA 13 needs NVIDIA driver 580+. Check before the multi-GB PyTorch download;
-    // break (PINOKIO.md shell.run `on` handlers) shows the reason and stops the install.
+    // Check hardware before multi-GB downloads: NVIDIA driver 580+ on Windows/Linux,
+    // or Apple Silicon with 16 GB+ unified memory on macOS.
     {
       method: "shell.run",
       params: {
@@ -30,7 +30,8 @@ module.exports = {
         message: ["python ../tools/check_driver.py"],
         on: [
           { event: "/OS Studio can't install:.*/", break: true },
-          { event: "/NVIDIA driver check passed/", kill: true }
+          { event: "/NVIDIA driver check passed/", kill: true },
+          { event: "/Apple Silicon check passed/", kill: true }
         ]
       }
     },
@@ -40,7 +41,7 @@ module.exports = {
         path: "app", venv: "env",
         env: installEnv,
         message: [
-          `${uv} pip install --python ${envPython} -r requirements.txt --index-strategy unsafe-best-match`,
+          `{{platform === 'darwin' ? '${uv} pip install --python ${envPython} -r requirements-mac.txt' : '${uv} pip install --python ${envPython} -r requirements.txt --index-strategy unsafe-best-match'}}`,
           `${uv} pip install --python ${envPython} whisperx==3.8.6 --no-deps`,
           "python ../tools/configure.py",
           "python ../tools/verify_install.py"

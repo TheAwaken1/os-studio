@@ -34,6 +34,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
+import device as _device  # noqa: E402
 import library  # noqa: E402
 import update_check  # noqa: E402
 
@@ -302,24 +303,36 @@ _CARD_GB: list = []
 
 
 def _card_total_gb() -> float | None:
-    """The graphics card's total memory, known before the engine has started."""
+    """The GPU's usable memory budget, known before the heavy engine has started."""
+    import sys as _sys
     gpu = _gpu()
     if gpu and gpu.get("total_gb"):
         return gpu["total_gb"]
     if not _CARD_GB:
-        try:
-            out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
-                                 capture_output=True, text=True, timeout=10).stdout
-            _CARD_GB.append(int(out.strip().splitlines()[0]) / 1024)
-        except Exception:
-            _CARD_GB.append(None)
+        if _sys.platform == "darwin":
+            import device as _dev
+            ram = _dev.system_ram_gb()
+            _CARD_GB.append(round(ram * 0.70, 1) if ram > 0 else None)
+        else:
+            try:
+                out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                                     capture_output=True, text=True, timeout=10).stdout
+                _CARD_GB.append(int(out.strip().splitlines()[0]) / 1024)
+            except Exception:
+                _CARD_GB.append(None)
     return _CARD_GB[0]
 
 
 def _default_writer() -> str:
-    """Auto's lyrics writer: the full-size Qwen 4B needs 8.4 GB, so smaller cards get
-    the 4-bit build (4.1 GB, same speed) — the same cut-off Auto uses for the song model."""
+    """Auto's lyrics writer: on NVIDIA cards under 11.5 GB use 4-bit Qwen 4B; on
+    Apple Silicon Macs (no bitsandbytes), 16 GB Macs use Qwen 2B (bf16, 4.1 GB)
+    and 24 GB+ Macs use full Qwen 4B (bf16, 8.4 GB)."""
+    import sys as _sys
     total = _card_total_gb()
+    if _sys.platform == "darwin":
+        if total is not None and total < 14.0:
+            return "qwen2b"
+        return library.DEFAULT_WRITER
     if total is not None and total < 11.5:
         return library.SMALL_CARD_WRITER
     return library.DEFAULT_WRITER
@@ -366,7 +379,7 @@ def state():
         "default_structure": library.DEFAULT_STRUCTURE,
         "default_lines": library.DEFAULT_LINES,
         "seconds_per_line": library.SECONDS_PER_LINE,
-        "auto_song_model": library.pick_song_model((_gpu() or {}).get("total_gb") or 99.0),
+        "auto_song_model": "full" if sys.platform == "darwin" else library.pick_song_model((_gpu() or {}).get("total_gb") or 99.0),
         "models": library.model_check(),
         "songs_dir": library.OUTPUT_DIR,
     }

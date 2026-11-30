@@ -7,7 +7,7 @@ module.exports = {
       params: {
         venv: "env",
         path: "app",
-        env: { PYTHONUTF8: "1", PYTHONUNBUFFERED: "1" },
+        env: { PYTHONUTF8: "1", PYTHONUNBUFFERED: "1", PYTORCH_ENABLE_MPS_FALLBACK: "1" },
         message: ["python -X utf8 app.py --no-browser --port {{port}}"],
         on: [{ event: "/(http:\\/\\/[0-9.:]+)/", done: true }]
       }
