@@ -68,10 +68,21 @@ class MacSupportTests(unittest.TestCase):
             if ln.strip() and not ln.strip().startswith("#")
         )
         self.assertIn("mlx>=", mac_pkgs)
+        self.assertIn("scipy==1.17.1", mac_pkgs)
         self.assertIn("torch==2.10.0", mac_pkgs)
         self.assertNotIn("cu130", mac_pkgs)
         self.assertNotIn("bitsandbytes", mac_pkgs)
         self.assertNotIn("triton-windows", mac_pkgs)
+
+    def test_friendly_error_does_not_mislabel_dlopen_as_missing_model(self):
+        import app as studio_app
+        err = ImportError(
+            "dlopen(/app/env/lib/python3.10/site-packages/scipy/sparse/linalg/_propack/_spropack.so): "
+            "tried: '/System/Volumes/Preboot/Cryptexes/OS/...' (no such file)"
+        )
+        msg = studio_app.friendly_error(err)
+        self.assertNotIn("A model file is missing", msg)
+        self.assertIn("Python library failed to load", msg)
 
     def test_yue2_loader_exposes_mps_device(self):
         devices = YuE2Loader.INPUT_TYPES()["required"]["device"][0]

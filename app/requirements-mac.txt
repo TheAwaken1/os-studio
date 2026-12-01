@@ -1,6 +1,7 @@
-# OS Studio — Python 3.10, macOS Apple Silicon (Metal / MPS, beta)
+# OS Studio — Python 3.12, macOS Apple Silicon (MLX + Metal / MPS, beta)
 #
-# Standard PyPI macOS arm64 wheels for PyTorch include Apple Metal (MPS) support.
+# Apple Silicon uses MLX for quantized YuE2-3B plus PyTorch MPS for stems/voice.
+# Python 3.12 + SciPy 1.17+ avoids the legacy Fortran _spropack dyld rejection on macOS 27+.
 # CUDA 13 pins, triton-windows, and bitsandbytes are omitted on macOS.
 #
 # Install:
@@ -28,7 +29,7 @@ accelerate==1.14.0
 torchsde==0.2.6
 trampoline==0.1.2
 einops==0.8.2
-scipy==1.15.3
+scipy==1.17.1                  # pure-C PROPACK/ARPACK (macOS 27+ dyld compatible)
 tiktoken==0.14.0
 comfy-kitchen==0.2.40          # used by the vendored ComfyUI core
 comfy-aimdo==0.6.0             # used by the vendored ComfyUI core

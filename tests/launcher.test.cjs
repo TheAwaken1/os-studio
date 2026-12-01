@@ -20,6 +20,7 @@ const root = path.resolve(__dirname, '..');
   assert(install.run.some(s => s.when === "{{!which('ffmpeg')}}" && JSON.stringify(s).includes('conda install -c conda-forge ffmpeg -y')));
   assert(JSON.stringify(install).includes('whisperx==3.8.6 --no-deps'));
   assert(JSON.stringify(install).includes('--python 3.10'));
+  assert(JSON.stringify(install).includes('--clear --python 3.12'));
   const dlStep = install.run.find(s => s.method === 'shell.run' && JSON.stringify(s.params.message).includes('download_models.py'));
   assert(dlStep && Array.isArray(dlStep.params.on), 'download_models.py step needs on event handler');
   const dlEv = dlStep.params.on.find(o => o.kill === true);

@@ -251,6 +251,8 @@ def friendly_error(exc: Exception) -> str:
     if "out of memory" in low:
         return ("The graphics card ran out of memory. Close other GPU apps "
                 "(ComfyUI, games, browsers with video) and try again.")
+    if isinstance(exc, ImportError) or "dlopen(" in low:
+        return f"A Python library failed to load: {text}"
     if isinstance(exc, FileNotFoundError) or "no such file" in low:
         return f"A model file is missing: {text}"
     return text.replace("[SongVoice] ", "").replace("[SongLRC] ", "")

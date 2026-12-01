@@ -17,9 +17,16 @@ module.exports = {
       params: { message: ["conda install -c conda-forge ffmpeg -y"] }
     },
     {
-      when: `{{!exists('app/${envPython}')}}`,
+      when: `{{platform !== 'darwin' && !exists('app/${envPython}')}}`,
       method: "shell.run",
       params: { message: ["uv venv --python 3.10 app/env"] }
+    },
+    // macOS uses Python 3.12 so SciPy 1.17+ (pure-C PROPACK/ARPACK) loads cleanly on
+    // macOS 27+. Using --clear upgrades earlier Python 3.10 Mac beta venvs on Update.
+    {
+      when: "{{platform === 'darwin' && !exists('app/env/bin/python3.12')}}",
+      method: "shell.run",
+      params: { message: ["uv venv --clear --python 3.12 app/env"] }
     },
     // Check hardware before multi-GB downloads: NVIDIA driver 580+ on Windows/Linux,
     // or Apple Silicon with 16 GB+ unified memory on macOS.
