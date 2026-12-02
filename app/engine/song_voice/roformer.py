@@ -412,7 +412,7 @@ class BSRoformer(nn.Module):
         if raw_audio.ndim == 2:
             raw_audio = rearrange(raw_audio, "b t -> b 1 t")
         raw_audio, packed = _pack_one(raw_audio, "* t")
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.amp.autocast("cuda" if device.type == "cuda" else "cpu", enabled=False):
             win = self.stft_window_fn(device=device)
             stft_repr = torch.stft(raw_audio.float(), **self.stft_kwargs, window=win, return_complex=True)
             stft_repr = torch.view_as_real(stft_repr)
@@ -448,7 +448,7 @@ class BSRoformer(nn.Module):
         mask = torch.stack([fn(x) for fn in self.mask_estimators], dim=1)
         mask = rearrange(mask, "b n t (f c) -> b n f t c", c=2)
 
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.amp.autocast("cuda" if device.type == "cuda" else "cpu", enabled=False):
             stft_c = torch.view_as_complex(rearrange(stft_repr.float(), "b f t c -> b 1 f t c").contiguous())
             mask_c = torch.view_as_complex(mask.float().contiguous())
             out_stft = rearrange(stft_c * mask_c, "b n (f s) t -> (b n s) f t", s=self.audio_channels)
@@ -552,7 +552,7 @@ class MelBandRoformer(nn.Module):
             raw_audio = rearrange(raw_audio, "b t -> b 1 t")
         batch, channels, raw_len = raw_audio.shape
         raw_audio, packed = _pack_one(raw_audio, "* t")
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.amp.autocast("cuda" if device.type == "cuda" else "cpu", enabled=False):
             win = self.stft_window_fn(device=device)
             stft_repr = torch.stft(raw_audio.float(), **self.stft_kwargs, window=win, return_complex=True)
             stft_repr = torch.view_as_real(stft_repr)
@@ -590,7 +590,7 @@ class MelBandRoformer(nn.Module):
         masks = torch.stack([fn(x) for fn in self.mask_estimators], dim=1)
         masks = rearrange(masks, "b n t (f c) -> b n f t c", c=2)
 
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.amp.autocast("cuda" if device.type == "cuda" else "cpu", enabled=False):
             stft_c = torch.view_as_complex(rearrange(stft_repr.float(), "b f t c -> b 1 f t c").contiguous())
             masks_c = torch.view_as_complex(masks.float().contiguous()).type(stft_c.dtype)
             scatter_idx = repeat(self.freq_indices, "f -> b n f t", b=batch, n=self.num_stems, t=stft_c.shape[-1])

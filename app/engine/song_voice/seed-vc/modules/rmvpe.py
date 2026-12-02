@@ -549,7 +549,7 @@ class RMVPE:
         f0 = 10 * (2 ** (cents_pred / 1200))
         f0[f0 == 10] = 0
         # f0 = np.array([10 * (2 ** (cent_pred / 1200)) if cent_pred else 0 for cent_pred in cents_pred])
-        return f0
+        return f0.astype(np.float32)
 
     def infer_from_audio(self, audio, thred=0.03):
         # torch.cuda.synchronize()
@@ -604,7 +604,7 @@ class RMVPE:
         for bib in range(hidden.shape[0]):
             f0s.append(self.decode(hidden[bib], thred=thred))
         f0s = np.stack(f0s)
-        f0s = torch.from_numpy(f0s).to(self.device)
+        f0s = torch.from_numpy(f0s).float().to(self.device)
         # torch.cuda.synchronize()
         # t3 = ttime()
         # print("hmvpe:%s\t%s\t%s\t%s"%(t1-t0,t2-t1,t3-t2,t3-t0))

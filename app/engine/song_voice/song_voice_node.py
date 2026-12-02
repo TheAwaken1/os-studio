@@ -544,8 +544,8 @@ class SeedVC:
         if style is None:
             style = self.style_of(reference[0])
 
-        f0_ref = torch.from_numpy(self.rmvpe.infer_from_audio(ref_16k[0], thred=0.03)).to(device)[None]
-        f0_src = torch.from_numpy(self.rmvpe.infer_from_audio(src_16k[0], thred=0.03)).to(device)[None]
+        f0_ref = torch.from_numpy(self.rmvpe.infer_from_audio(ref_16k[0], thred=0.03)).float().to(device)[None]
+        f0_src = torch.from_numpy(self.rmvpe.infer_from_audio(src_16k[0], thred=0.03)).float().to(device)[None]
         voiced_ref, voiced_src = f0_ref[f0_ref > 1], f0_src[f0_src > 1]
         semitones = _resolve_pitch_shift(voiced_ref, voiced_src, pitch_mode, pitch_shift, ref_pitch_offset)
         f0_alt = f0_src.clone()

@@ -1514,7 +1514,7 @@ def _write_down_lyrics(vocals) -> list:
     wave = vocals["waveform"][0].float().mean(dim=0)
     wave = torchaudio.functional.resample(wave, vocals["sample_rate"], 16000).numpy()
     asr_dev = 0 if _device.is_cuda() else ("mps" if _device.is_mps() else -1)
-    asr_dtype = torch.float16 if _device.is_gpu() else torch.float32
+    asr_dtype = torch.float16 if _device.is_cuda() else torch.float32
     asr = pipeline("automatic-speech-recognition", model=WHISPER_ID, device=asr_dev, dtype=asr_dtype)
     word_level = True
     try:

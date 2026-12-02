@@ -221,6 +221,18 @@ class MacSupportTests(unittest.TestCase):
             service._lyrics_model = None
             service._lyrics_writer = None
 
+    def test_voice_modules_avoid_mps_float64_and_hardcoded_cuda_autocast(self):
+        rmvpe_src = (APP / "engine" / "song_voice" / "seed-vc" / "modules" / "rmvpe.py").read_text(encoding="utf-8")
+        self.assertIn("return f0.astype(np.float32)", rmvpe_src)
+        self.assertIn("torch.from_numpy(f0s).float().to(self.device)", rmvpe_src)
+
+        node_src = (APP / "engine" / "song_voice" / "song_voice_node.py").read_text(encoding="utf-8")
+        self.assertNotIn("infer_from_audio(ref_16k[0], thred=0.03)).to(device)", node_src)
+        self.assertNotIn("infer_from_audio(src_16k[0], thred=0.03)).to(device)", node_src)
+
+        roformer_src = (APP / "engine" / "song_voice" / "roformer.py").read_text(encoding="utf-8")
+        self.assertNotIn('autocast("cuda",', roformer_src)
+
 
 if __name__ == "__main__":
     unittest.main()
