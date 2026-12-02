@@ -232,6 +232,39 @@ class MacSupportTests(unittest.TestCase):
 
         roformer_src = (APP / "engine" / "song_voice" / "roformer.py").read_text(encoding="utf-8")
         self.assertNotIn('autocast("cuda",', roformer_src)
+        self.assertNotIn("scatter_add_(2, scatter_idx, masks_c)", roformer_src)
+
+    def test_mel_band_roformer_real_scatter_matches_complex(self):
+        import torch
+        from einops import repeat
+        from song_voice.roformer import MelBandRoformer
+
+        torch.manual_seed(0)
+        model = MelBandRoformer(
+            dim=16, depth=1, stereo=True, num_stems=1,
+            time_transformer_depth=1, freq_transformer_depth=1,
+            num_bands=8, dim_head=8, heads=2,
+            stft_n_fft=256, stft_hop_length=128, stft_win_length=256,
+            sample_rate=44100,
+        ).eval()
+        audio = torch.randn(1, 2, 1024)
+        with torch.no_grad():
+            out = model(audio)
+        self.assertEqual(tuple(out.shape), (1, 1, 2, 1024))
+        self.assertTrue(torch.isfinite(out).all().item())
+
+        # Bit-exact parity between float32 real/imag scatter_add_ and complex scatter_add_
+        b, n, f_bands, t = 1, 1, model.freq_indices.shape[0], 9
+        f_total = model.num_bands_per_freq.shape[0] * 2
+        masks = torch.randn(b, n, f_bands, t, 2)
+        idx_c = repeat(model.freq_indices, "f -> b n f t", b=b, n=n, t=t)
+        ref = torch.zeros((b, n, f_total, t), dtype=torch.complex64).scatter_add_(
+            2, idx_c, torch.view_as_complex(masks.contiguous())
+        )
+        idx_ri = repeat(model.freq_indices, "f -> b n f t c", b=b, n=n, t=t, c=2)
+        got_ri = torch.zeros((b, n, f_total, t, 2), dtype=torch.float32).scatter_add_(2, idx_ri, masks)
+        got = torch.view_as_complex(got_ri)
+        self.assertTrue(torch.equal(ref, got))
 
 
 if __name__ == "__main__":

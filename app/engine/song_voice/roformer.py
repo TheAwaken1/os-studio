@@ -592,10 +592,15 @@ class MelBandRoformer(nn.Module):
 
         with torch.amp.autocast("cuda" if device.type == "cuda" else "cpu", enabled=False):
             stft_c = torch.view_as_complex(rearrange(stft_repr.float(), "b f t c -> b 1 f t c").contiguous())
-            masks_c = torch.view_as_complex(masks.float().contiguous()).type(stft_c.dtype)
-            scatter_idx = repeat(self.freq_indices, "f -> b n f t", b=batch, n=self.num_stems, t=stft_c.shape[-1])
-            expanded = repeat(stft_c, "b 1 ... -> b n ...", n=self.num_stems)
-            summed = torch.zeros_like(expanded).scatter_add_(2, scatter_idx, masks_c)
+            # Scatter real/imag as float32 before view_as_complex: PyTorch MPS does not
+            # implement scatter_add_ for complex tensors (and float32 scatter is bit-exact).
+            masks_ri = masks.float().contiguous()
+            scatter_idx = repeat(self.freq_indices, "f -> b n f t c",
+                                 b=batch, n=self.num_stems, t=stft_c.shape[-1], c=2)
+            summed_ri = torch.zeros((batch, self.num_stems, stft_c.shape[2], stft_c.shape[3], 2),
+                                    device=masks_ri.device, dtype=torch.float32)
+            summed_ri.scatter_add_(2, scatter_idx, masks_ri)
+            summed = torch.view_as_complex(summed_ri).type(stft_c.dtype)
             denom = repeat(self.num_bands_per_freq, "f -> (f r) 1", r=channels).float()
             averaged = summed / denom.clamp(min=1e-8)
             out_stft = rearrange(stft_c * averaged, "b n (f s) t -> (b n s) f t", s=self.audio_channels)

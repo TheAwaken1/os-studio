@@ -23,6 +23,12 @@ import sys
 import threading
 import time
 import traceback
+import warnings
+
+if sys.platform == "darwin":
+    # PyTorch 2.10 MPS internal FFT/STFT kernel triggers a harmless Resize.cpp
+    # deprecation warning on every chunk; silence it so Mac logs stay readable.
+    warnings.filterwarnings("ignore", message="An output with one or more elements was resized", category=UserWarning)
 
 import bootstrap
 
