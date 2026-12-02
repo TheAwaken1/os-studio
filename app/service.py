@@ -434,7 +434,12 @@ def _load_lyrics_model(writer: dict, rep):
     rep.start("load")
     _make_room(writer["vram_gb"] + 1.0, keep="lyrics")
     if not use_quant:
-        model = Qwen3VLForConditionalGeneration.from_pretrained(path, dtype=torch.bfloat16)
+        # On Apple Silicon MPS, PyTorch's SDPA Metal kernel in bfloat16 can produce
+        # NaN logits on longer prompts; eager attention keeps attention softmax in float32.
+        load_kwargs = {"dtype": torch.bfloat16}
+        if dev == "mps":
+            load_kwargs["attn_implementation"] = "eager"
+        model = Qwen3VLForConditionalGeneration.from_pretrained(path, **load_kwargs)
         model.to(dev)
     else:
         from transformers import BitsAndBytesConfig
@@ -498,7 +503,9 @@ def write_lyrics(idea: str, on_text=None, writer: str = "", structure=None, line
             dev = ("cuda" if getattr(getattr(torch, "cuda", None), "is_available", lambda: False)()
                    else "mps" if getattr(getattr(getattr(torch, "backends", None), "mps", None), "is_available", lambda: False)()
                    else "cpu")
-            inputs = proc(text=[prompt], return_tensors="pt").to(dev)
+            model_dev = getattr(model, "device", None)
+            run_dev = str(model_dev) if isinstance(model_dev, (str, getattr(torch, "device", tuple()))) else dev
+            inputs = proc(text=[prompt], return_tensors="pt").to(run_dev)
             pieces: list[str] = []
 
             class Live(TextStreamer):
@@ -514,10 +521,35 @@ def write_lyrics(idea: str, on_text=None, writer: str = "", structure=None, line
                     return _cancel.is_set()
 
             with torch.inference_mode():
-                out = model.generate(
-                    **inputs, **sampling,
-                    streamer=Live(proc.tokenizer, skip_prompt=True, skip_special_tokens=True),
-                    stopping_criteria=StoppingCriteriaList([Stop()]))
+                try:
+                    out = model.generate(
+                        **inputs, **sampling,
+                        streamer=Live(proc.tokenizer, skip_prompt=True, skip_special_tokens=True),
+                        stopping_criteria=StoppingCriteriaList([Stop()]))
+                except RuntimeError as gen_err:
+                    low_err = str(gen_err).lower()
+                    if not (run_dev.startswith("mps") and ("probability tensor" in low_err or "nan" in low_err)):
+                        raise
+                    pieces.clear()
+                    try:
+                        import device as _dev
+                        _dev.empty_cache()
+                        can_fp32_mps = _dev.total_gpu_gb() >= 20.0
+                    except Exception:
+                        can_fp32_mps = False
+                    if can_fp32_mps and getattr(model, "dtype", None) != torch.float32:
+                        print("[studio] MPS bfloat16 lyrics hit NaN; switching lyrics writer to float32 on MPS", flush=True)
+                        model.to(dtype=torch.float32)
+                        retry_dev = "mps"
+                    else:
+                        print("[studio] MPS lyrics hit NaN; falling back to float32 on CPU", flush=True)
+                        model.to(device="cpu", dtype=torch.float32)
+                        retry_dev = "cpu"
+                    inputs = proc(text=[prompt], return_tensors="pt").to(retry_dev)
+                    out = model.generate(
+                        **inputs, **sampling,
+                        streamer=Live(proc.tokenizer, skip_prompt=True, skip_special_tokens=True),
+                        stopping_criteria=StoppingCriteriaList([Stop()]))
             _check()
             text = proc.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
             rep.finish()
@@ -566,15 +598,39 @@ def write_style(idea: str, engine: str = "yue2", writer: str = "") -> dict:
             dev = ("cuda" if getattr(getattr(torch, "cuda", None), "is_available", lambda: False)()
                    else "mps" if getattr(getattr(getattr(torch, "backends", None), "mps", None), "is_available", lambda: False)()
                    else "cpu")
-            inputs = proc(text=[prompt], return_tensors="pt").to(dev)
+            model_dev = getattr(model, "device", None)
+            run_dev = str(model_dev) if isinstance(model_dev, (str, getattr(torch, "device", tuple()))) else dev
+            inputs = proc(text=[prompt], return_tensors="pt").to(run_dev)
 
             class Stop(StoppingCriteria):
                 def __call__(self, input_ids, scores, **kwargs):
                     return _cancel.is_set()
 
             with torch.inference_mode():
-                out = model.generate(**inputs, **dict(LYRICS_SAMPLING, max_new_tokens=160),
-                                     stopping_criteria=StoppingCriteriaList([Stop()]))
+                try:
+                    out = model.generate(**inputs, **dict(LYRICS_SAMPLING, max_new_tokens=160),
+                                         stopping_criteria=StoppingCriteriaList([Stop()]))
+                except RuntimeError as gen_err:
+                    low_err = str(gen_err).lower()
+                    if not (run_dev.startswith("mps") and ("probability tensor" in low_err or "nan" in low_err)):
+                        raise
+                    try:
+                        import device as _dev
+                        _dev.empty_cache()
+                        can_fp32_mps = _dev.total_gpu_gb() >= 20.0
+                    except Exception:
+                        can_fp32_mps = False
+                    if can_fp32_mps and getattr(model, "dtype", None) != torch.float32:
+                        print("[studio] MPS bfloat16 style hit NaN; switching lyrics writer to float32 on MPS", flush=True)
+                        model.to(dtype=torch.float32)
+                        retry_dev = "mps"
+                    else:
+                        print("[studio] MPS style hit NaN; falling back to float32 on CPU", flush=True)
+                        model.to(device="cpu", dtype=torch.float32)
+                        retry_dev = "cpu"
+                    inputs = proc(text=[prompt], return_tensors="pt").to(retry_dev)
+                    out = model.generate(**inputs, **dict(LYRICS_SAMPLING, max_new_tokens=160),
+                                         stopping_criteria=StoppingCriteriaList([Stop()]))
             _check()
             text = proc.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
             result = library.parse_style_reply(text)

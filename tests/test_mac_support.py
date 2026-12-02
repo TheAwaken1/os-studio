@@ -159,6 +159,68 @@ class MacSupportTests(unittest.TestCase):
             self.assertIn("K:C", abc)
             self.assertIn("YuE2-3B-MLX", info)
 
+    def test_mps_lyrics_uses_eager_attention_and_retries_on_nan(self):
+        import torch
+
+        fake_model = mock.MagicMock()
+        fake_model.device = "mps"
+        fake_model.dtype = torch.bfloat16
+        fake_rep = mock.MagicMock()
+        writer = library.get_writer("qwen4b")
+
+        with mock.patch.object(device, "device_type", return_value="mps"), \
+             mock.patch.object(device, "bitsandbytes_available", return_value=False), \
+             mock.patch.object(device, "allocated_gb", return_value=8.3), \
+             mock.patch.object(library, "writer_installed", return_value=True), \
+             mock.patch.object(service, "_make_room"), \
+             mock.patch("transformers.Qwen3VLForConditionalGeneration.from_pretrained", return_value=fake_model) as fp, \
+             mock.patch("transformers.AutoProcessor.from_pretrained", return_value=mock.MagicMock()):
+            service._load_lyrics_model(writer, fake_rep)
+            self.assertEqual(fp.call_args.kwargs.get("attn_implementation"), "eager")
+
+        # Verify write_lyrics recovers from MPS multinomial NaN by promoting to float32
+        calls = {"n": 0}
+        fake_proc = mock.MagicMock()
+        fake_proc.apply_chat_template.return_value = "prompt"
+        fake_proc.tokenizer = mock.MagicMock()
+
+        class FakeInputs(dict):
+            def to(self, _dev):
+                return self
+
+        fake_inputs = FakeInputs({"input_ids": torch.tensor([[1, 2, 3]])})
+        fake_proc.return_value = fake_inputs
+        fake_proc.decode.return_value = "[verse]\nline 1\nline 2\nline 3\nline 4"
+        fake_model.processor = fake_proc
+
+        def fake_generate(**_kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("probability tensor contains either `inf`, `nan` or element < 0")
+            return torch.tensor([[1, 2, 3, 4, 5]])
+
+        fake_model.generate.side_effect = fake_generate
+        fake_mps_torch = mock.MagicMock(wraps=torch)
+        fake_mps_torch.float32 = torch.float32
+        fake_mps_torch.bfloat16 = torch.bfloat16
+        fake_mps_torch.device = torch.device
+        fake_mps_torch.cuda.is_available.return_value = False
+        fake_mps_torch.backends.mps.is_available.return_value = True
+
+        service._lyrics_model = fake_model
+        service._lyrics_writer = "qwen4b"
+        try:
+            with mock.patch.dict(sys.modules, {"torch": fake_mps_torch}), \
+                 mock.patch.object(device, "total_gpu_gb", return_value=107.5), \
+                 mock.patch.object(device, "empty_cache"):
+                out = service.write_lyrics("test idea", writer="qwen4b", structure=["verse"], lines=4)
+            self.assertEqual(calls["n"], 2)
+            fake_model.to.assert_any_call(dtype=torch.float32)
+            self.assertIn("[verse]", out)
+        finally:
+            service._lyrics_model = None
+            service._lyrics_writer = None
+
 
 if __name__ == "__main__":
     unittest.main()
