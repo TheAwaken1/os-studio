@@ -8,7 +8,9 @@ https://github.com/user-attachments/assets/fbbdc2db-596c-4fd4-9fa3-b6920026a5d9
 
 **OS Studio**: OS means Open Source. Create. Sing. Listen. with open-source song models: **YuE2** (default) and **ACE-Step 1.5** (experimental, lower quality). The name does not replace the model/dependency licenses described below.
 
-Windows or Linux, NVIDIA 8 GB+. Write lyrics, create a song, sync lyrics, and re-sing it using a voice you have permission to use.
+Windows or Linux (NVIDIA 8 GB+) · macOS Apple Silicon (16 GB+ unified memory, **beta**). Write lyrics, create a song, sync lyrics, and re-sing it using a voice you have permission to use.
+
+> **macOS Apple Silicon Beta (`mac-beta` branch):** Install in Pinokio via **Discover → Download from URL** using `https://github.com/TheAwaken1/os-studio` with branch **`mac-beta`**, then click **Install** and **Start**. Requires Apple Silicon (M1 or newer) with **16 GB+ unified memory**. Songs run on a native Apple Silicon **MLX** quantized YuE2-3B engine (`8-bit` ~4.2 GB on 24 GB+ Macs; `4-bit` ~3.4 GB on 16 GB Macs) inside an isolated worker process so Metal memory stays small and is released immediately after every song. If anything goes wrong, just screenshot the Pinokio terminal or share the **Activity** log (`app/logs/studio.log`) — your Mac hardware check is already logged automatically during install and startup.
 
 OS Studio has two modes: **Create** for making music and **Listen** for playing your saved songs. The composer includes a guided lyrics editor, target-length controls, a searchable style library, microphone recording, and saved voice-reference previews. The player supports a continuous queue, shuffle/repeat, a mini-player, and supported phone lock-screen controls.
 

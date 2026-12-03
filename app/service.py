@@ -23,6 +23,12 @@ import sys
 import threading
 import time
 import traceback
+import warnings
+
+if sys.platform == "darwin":
+    # PyTorch 2.10 MPS internal FFT/STFT kernel triggers a harmless Resize.cpp
+    # deprecation warning on every chunk; silence it so Mac logs stay readable.
+    warnings.filterwarnings("ignore", message="An output with one or more elements was resized", category=UserWarning)
 
 import bootstrap
 
@@ -31,6 +37,7 @@ APP_ROOT = bootstrap.APP_ROOT
 if APP_ROOT not in sys.path:
     sys.path.insert(0, APP_ROOT)
 
+import device as _device  # noqa: E402  (CUDA / Apple Silicon MPS helpers)
 import library  # noqa: E402  (needs APP_ROOT on sys.path)
 
 # The lyrics writer's instructions are built per song from the structure the
@@ -82,25 +89,30 @@ YUE2_MEMORY = {
 
 
 def resolve_memory(mode: str = "auto") -> str:
-    """'auto' picks the low-memory profile on cards under 14 GB."""
+    """'auto' picks the low-memory profile on GPUs under 14 GB (including 16 GB Macs)."""
     if mode in YUE2_MEMORY:
         return mode
     import torch
-    if torch.cuda.is_available():
+    if getattr(getattr(torch, "cuda", None), "is_available", lambda: False)():
         total_gb = torch.cuda.get_device_properties(0).total_memory / 2**30
         return "low" if total_gb < 14 else "standard"
+    mps = getattr(getattr(torch, "backends", None), "mps", None)
+    if mps is not None and mps.is_available():
+        import device as _dev
+        return "low" if _dev.total_gpu_gb() < 14 else "standard"
     return "standard"
 
+
 def resolve_song_model(model: str = "auto") -> str:
-    """'auto' = the full model on big cards, the small INT8 file on small ones
-    (when it is installed)."""
+    """'auto' = native MLX quantized model on Apple Silicon Macs (avoids PyTorch MPS
+    memory blowup), the full model on big NVIDIA cards, or the small INT8 file on
+    smaller NVIDIA cards."""
     if model and model != "auto":
         library.get_song_model(model)                 # raises on unknown ids
         return model
-    import torch
-    total_gb = 99.0
-    if torch.cuda.is_available():
-        total_gb = torch.cuda.get_device_properties(0).total_memory / 2**30
+    if sys.platform == "darwin" or _device.is_mps():
+        return library.pick_mac_song_model(_device.system_ram_gb())
+    total_gb = _device.total_gpu_gb() if _device.is_cuda() else 99.0
     return library.pick_song_model(total_gb)
 
 
@@ -108,6 +120,27 @@ _run_lock = threading.Lock()      # one GPU job at a time
 _cancel = threading.Event()
 _lyrics_model = None
 _lyrics_writer = None             # id of the writer currently on the GPU
+_mlx_proc = None
+_mlx_proc_lock = threading.Lock()
+
+
+def _kill_mlx_proc() -> None:
+    """Terminate an active MLX worker subprocess so macOS reclaims Metal RAM at once."""
+    global _mlx_proc
+    with _mlx_proc_lock:
+        proc = _mlx_proc
+        _mlx_proc = None
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+            proc.wait(timeout=5)
+    except Exception:
+        pass
 
 
 class Cancelled(RuntimeError):
@@ -224,6 +257,7 @@ bootstrap.set_progress_hook(_progress_hook)
 def cancel():
     import comfy.model_management as mm
     _cancel.set()
+    _kill_mlx_proc()
     mm.interrupt_current_processing(True)
 
 
@@ -250,7 +284,7 @@ def _release_after_cancel(exc: BaseException) -> None:
         seen.add(id(exc))
         traceback.clear_frames(exc.__traceback__)
         exc = exc.__context__
-    for release in (_drop_lyrics_model, _drop_yue2, _drop_native, _park_voice_models,
+    for release in (_kill_mlx_proc, _drop_lyrics_model, _drop_yue2, _drop_native, _park_voice_models,
                     mm.unload_all_models, mm.cleanup_models, mm.soft_empty_cache):
         try:
             release()
@@ -261,9 +295,9 @@ def _release_after_cancel(exc: BaseException) -> None:
 
 
 def _release_after_oom(exc: BaseException) -> None:
-    """When CUDA runs out of memory, clear traceback frames holding half-loaded models
-    and unload every model so VRAM is returned immediately instead of staying leaked."""
-    if not ("out of memory" in str(exc).lower() or type(exc).__name__ == "OutOfMemoryError"):
+    """When GPU runs out of memory (CUDA or MPS), clear traceback frames holding
+    half-loaded models and unload every model so memory is returned immediately."""
+    if not _device.is_oom(exc):
         return
     import comfy.model_management as mm
     seen = set()
@@ -272,7 +306,7 @@ def _release_after_oom(exc: BaseException) -> None:
         seen.add(id(cur))
         traceback.clear_frames(cur.__traceback__)
         cur = cur.__context__
-    for release in (_drop_lyrics_model, _drop_sheetsage, _drop_yue2, _drop_native, _park_voice_models,
+    for release in (_kill_mlx_proc, _drop_lyrics_model, _drop_sheetsage, _drop_yue2, _drop_native, _park_voice_models,
                     mm.unload_all_models, mm.cleanup_models, mm.soft_empty_cache):
         try:
             release()
@@ -284,17 +318,11 @@ def _release_after_oom(exc: BaseException) -> None:
 
 # ------------------------------------------------------------------ VRAM
 def _free_gb() -> float:
-    import torch
-    if not torch.cuda.is_available():
-        return 99.0
-    return torch.cuda.mem_get_info()[0] / 2**30
+    return _device.free_gpu_gb()
 
 
 def _flush():
-    import torch
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    _device.empty_cache()
 
 
 def _drop_lyrics_model():
@@ -369,12 +397,7 @@ def _make_room(need_gb: float, keep: str):
 
 
 def gpu_status() -> dict:
-    import torch
-    if not torch.cuda.is_available():
-        return {"available": False}
-    free, total = torch.cuda.mem_get_info()
-    return {"available": True, "name": torch.cuda.get_device_name(0),
-            "total_gb": round(total / 2**30, 1), "used_gb": round((total - free) / 2**30, 1)}
+    return _device.gpu_status()
 
 
 # ------------------------------------------------------------------ lyrics
@@ -397,6 +420,13 @@ def _load_lyrics_model(writer: dict, rep):
     import torch
     from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
+    dev = _device.device_type()
+    use_quant = writer["bits"] != 16 and _device.bitsandbytes_available()
+    if writer["bits"] != 16 and not use_quant:
+        fallback_id = "qwen2b" if _device.total_gpu_gb() < 14 else "qwen4b"
+        print(f"[studio] bitsandbytes unavailable on {dev}; using '{fallback_id}' in bfloat16", flush=True)
+        writer = library.get_writer(fallback_id)
+
     path = library.writer_dir(writer)
     if not library.writer_installed(writer):
         rep.start("download")
@@ -409,9 +439,14 @@ def _load_lyrics_model(writer: dict, rep):
 
     rep.start("load")
     _make_room(writer["vram_gb"] + 1.0, keep="lyrics")
-    if writer["bits"] == 16:
-        model = Qwen3VLForConditionalGeneration.from_pretrained(path, dtype=torch.bfloat16)
-        model.to("cuda")
+    if not use_quant:
+        # On Apple Silicon MPS, PyTorch's SDPA Metal kernel in bfloat16 can produce
+        # NaN logits on longer prompts; eager attention keeps attention softmax in float32.
+        load_kwargs = {"dtype": torch.bfloat16}
+        if dev == "mps":
+            load_kwargs["attn_implementation"] = "eager"
+        model = Qwen3VLForConditionalGeneration.from_pretrained(path, **load_kwargs)
+        model.to(dev)
     else:
         from transformers import BitsAndBytesConfig
         if writer["bits"] == 8:
@@ -425,8 +460,8 @@ def _load_lyrics_model(writer: dict, rep):
     model.eval()
     model.processor = AutoProcessor.from_pretrained(path)
     _lyrics_model, _lyrics_writer = model, writer["id"]
-    print(f"[studio] lyrics writer '{writer['id']}' loaded "
-          f"({torch.cuda.memory_allocated() / 2**30:.1f} GiB)", flush=True)
+    print(f"[studio] lyrics writer '{writer['id']}' loaded on {dev} "
+          f"({_device.allocated_gb():.1f} GiB)", flush=True)
 
 
 def write_lyrics(idea: str, on_text=None, writer: str = "", structure=None, lines=None,
@@ -471,7 +506,12 @@ def write_lyrics(idea: str, on_text=None, writer: str = "", structure=None, line
             chat = [{"role": "system", "content": system_prompt},
                     {"role": "user", "content": idea}]
             prompt = proc.apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
-            inputs = proc(text=[prompt], return_tensors="pt").to("cuda")
+            dev = ("cuda" if getattr(getattr(torch, "cuda", None), "is_available", lambda: False)()
+                   else "mps" if getattr(getattr(getattr(torch, "backends", None), "mps", None), "is_available", lambda: False)()
+                   else "cpu")
+            model_dev = getattr(model, "device", None)
+            run_dev = str(model_dev) if isinstance(model_dev, (str, getattr(torch, "device", tuple()))) else dev
+            inputs = proc(text=[prompt], return_tensors="pt").to(run_dev)
             pieces: list[str] = []
 
             class Live(TextStreamer):
@@ -487,10 +527,35 @@ def write_lyrics(idea: str, on_text=None, writer: str = "", structure=None, line
                     return _cancel.is_set()
 
             with torch.inference_mode():
-                out = model.generate(
-                    **inputs, **sampling,
-                    streamer=Live(proc.tokenizer, skip_prompt=True, skip_special_tokens=True),
-                    stopping_criteria=StoppingCriteriaList([Stop()]))
+                try:
+                    out = model.generate(
+                        **inputs, **sampling,
+                        streamer=Live(proc.tokenizer, skip_prompt=True, skip_special_tokens=True),
+                        stopping_criteria=StoppingCriteriaList([Stop()]))
+                except RuntimeError as gen_err:
+                    low_err = str(gen_err).lower()
+                    if not (run_dev.startswith("mps") and ("probability tensor" in low_err or "nan" in low_err)):
+                        raise
+                    pieces.clear()
+                    try:
+                        import device as _dev
+                        _dev.empty_cache()
+                        can_fp32_mps = _dev.total_gpu_gb() >= 20.0
+                    except Exception:
+                        can_fp32_mps = False
+                    if can_fp32_mps and getattr(model, "dtype", None) != torch.float32:
+                        print("[studio] MPS bfloat16 lyrics hit NaN; switching lyrics writer to float32 on MPS", flush=True)
+                        model.to(dtype=torch.float32)
+                        retry_dev = "mps"
+                    else:
+                        print("[studio] MPS lyrics hit NaN; falling back to float32 on CPU", flush=True)
+                        model.to(device="cpu", dtype=torch.float32)
+                        retry_dev = "cpu"
+                    inputs = proc(text=[prompt], return_tensors="pt").to(retry_dev)
+                    out = model.generate(
+                        **inputs, **sampling,
+                        streamer=Live(proc.tokenizer, skip_prompt=True, skip_special_tokens=True),
+                        stopping_criteria=StoppingCriteriaList([Stop()]))
             _check()
             text = proc.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
             rep.finish()
@@ -536,15 +601,42 @@ def write_style(idea: str, engine: str = "yue2", writer: str = "") -> dict:
             chat = [{"role": "system", "content": library.style_writer_prompt(engine)},
                     {"role": "user", "content": idea}]
             prompt = proc.apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
-            inputs = proc(text=[prompt], return_tensors="pt").to("cuda")
+            dev = ("cuda" if getattr(getattr(torch, "cuda", None), "is_available", lambda: False)()
+                   else "mps" if getattr(getattr(getattr(torch, "backends", None), "mps", None), "is_available", lambda: False)()
+                   else "cpu")
+            model_dev = getattr(model, "device", None)
+            run_dev = str(model_dev) if isinstance(model_dev, (str, getattr(torch, "device", tuple()))) else dev
+            inputs = proc(text=[prompt], return_tensors="pt").to(run_dev)
 
             class Stop(StoppingCriteria):
                 def __call__(self, input_ids, scores, **kwargs):
                     return _cancel.is_set()
 
             with torch.inference_mode():
-                out = model.generate(**inputs, **dict(LYRICS_SAMPLING, max_new_tokens=160),
-                                     stopping_criteria=StoppingCriteriaList([Stop()]))
+                try:
+                    out = model.generate(**inputs, **dict(LYRICS_SAMPLING, max_new_tokens=160),
+                                         stopping_criteria=StoppingCriteriaList([Stop()]))
+                except RuntimeError as gen_err:
+                    low_err = str(gen_err).lower()
+                    if not (run_dev.startswith("mps") and ("probability tensor" in low_err or "nan" in low_err)):
+                        raise
+                    try:
+                        import device as _dev
+                        _dev.empty_cache()
+                        can_fp32_mps = _dev.total_gpu_gb() >= 20.0
+                    except Exception:
+                        can_fp32_mps = False
+                    if can_fp32_mps and getattr(model, "dtype", None) != torch.float32:
+                        print("[studio] MPS bfloat16 style hit NaN; switching lyrics writer to float32 on MPS", flush=True)
+                        model.to(dtype=torch.float32)
+                        retry_dev = "mps"
+                    else:
+                        print("[studio] MPS style hit NaN; falling back to float32 on CPU", flush=True)
+                        model.to(device="cpu", dtype=torch.float32)
+                        retry_dev = "cpu"
+                    inputs = proc(text=[prompt], return_tensors="pt").to(retry_dev)
+                    out = model.generate(**inputs, **dict(LYRICS_SAMPLING, max_new_tokens=160),
+                                         stopping_criteria=StoppingCriteriaList([Stop()]))
             _check()
             text = proc.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
             result = library.parse_style_reply(text)
@@ -753,7 +845,10 @@ def _ensure_yue2(rep):
         rep.skip("load")
     else:
         rep.start("load")
-    (pipe,) = YuE2Loader().load(**YUE2_LOAD)
+    load_cfg = dict(YUE2_LOAD, device=_device.device_type())
+    if _device.is_mps():
+        load_cfg["memory_budget_gib"] = max(8, min(32, int(_device.total_gpu_gb())))
+    (pipe,) = YuE2Loader().load(**load_cfg)
     return pipe
 
 
@@ -923,6 +1018,125 @@ def _clone_and_mix(audio: dict, voice: str, settings: dict, rep, stem_cache_key:
     return final, vocals_sidecar, music, all_vocals, semitones, sep_info
 
 
+def mlx_generate(variant: str, style: str, lyrics: str, seed: int, cot: str = "off",
+                 score: str = "", sample: dict | None = None, on_stage=None,
+                 on_load=None, worker_script: str | None = None):
+    """Run YuE2-3B natively on Apple Silicon MLX inside an isolated subprocess.
+
+    Running in a child process guarantees 100% of Metal unified memory is reclaimed
+    by macOS as soon as the song finishes or the user presses Cancel.
+    """
+    global _mlx_proc
+    import collections
+    import json
+    import subprocess
+    import tempfile
+    import soundfile as sf
+    import torch
+
+    worker = worker_script or os.path.join(APP_ROOT, "engine", "yue2_mlx_worker.py")
+    if not os.path.isfile(worker):
+        raise FileNotFoundError(f"MLX worker script is missing: {worker}")
+    sample_cfg = dict(YUE2_SAMPLE)
+    if sample:
+        sample_cfg.update(sample)
+    prefix = "OS_STUDIO_PROGRESS:"
+    tail: collections.deque[str] = collections.deque(maxlen=25)
+
+    with tempfile.TemporaryDirectory(prefix="os_studio_mlx_") as tmp:
+        req_path = os.path.join(tmp, "request.json")
+        out_wav = os.path.join(tmp, "song.wav")
+        out_json = os.path.join(tmp, "result.json")
+        req = {
+            "mlx_root": library.mlx_root(),
+            "variant": variant,
+            "style": style,
+            "lyrics": lyrics,
+            "cot": cot,
+            "abc": score or None,
+            "seed": int(seed),
+            "cfg_scale": sample_cfg.get("cfg_scale", -1),
+            "ode_steps": int(sample_cfg.get("ode_steps", 32)),
+            "abc_max_tokens": int(sample_cfg.get("abc_max_tokens", 4096)),
+            "semantic_max_tokens": int(sample_cfg.get("semantic_max_tokens", 9000)),
+            "abc_temperature": float(sample_cfg.get("abc_temperature", 0.7)),
+            "semantic_temperature": float(sample_cfg.get("semantic_temperature", 1.0)),
+            "ram_gb": float(_device.system_ram_gb() or 24.0),
+            "out_wav": out_wav,
+            "out_json": out_json,
+        }
+        with open(req_path, "w", encoding="utf-8") as fh:
+            json.dump(req, fh, ensure_ascii=False)
+
+        env = dict(os.environ, PYTHONUTF8="1", PYTHONUNBUFFERED="1")
+        proc = subprocess.Popen(
+            [sys.executable, "-u", worker, req_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            env=env,
+        )
+        with _mlx_proc_lock:
+            _mlx_proc = proc
+        try:
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                line = raw.rstrip("\r\n")
+                if not line:
+                    continue
+                if line.startswith(prefix):
+                    try:
+                        ev = json.loads(line[len(prefix):])
+                        label = str(ev.get("label") or "")
+                        if label == "Loading model":
+                            if on_load:
+                                on_load()
+                        elif on_stage:
+                            on_stage(label, int(ev.get("completed") or 0),
+                                     int(ev.get("total") or 0), str(ev.get("unit") or ""))
+                    except Exception:
+                        pass
+                else:
+                    tail.append(line)
+                    print(line, flush=True)
+                if _cancel.is_set():
+                    _kill_mlx_proc()
+                    raise Cancelled("Cancelled")
+            rc = proc.wait()
+        finally:
+            with _mlx_proc_lock:
+                if _mlx_proc is proc:
+                    _mlx_proc = None
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+
+        if _cancel.is_set():
+            raise Cancelled("Cancelled")
+        if rc != 0:
+            err_detail = "\n".join(list(tail)[-6:])
+            raise RuntimeError(f"YuE2 MLX worker exited with code {rc}." + (f"\n{err_detail}" if err_detail else ""))
+        if not os.path.isfile(out_wav) or not os.path.isfile(out_json):
+            raise RuntimeError("YuE2 MLX worker finished without writing audio output.")
+
+        with open(out_json, encoding="utf-8") as fh:
+            meta = json.load(fh)
+        data, rate = sf.read(out_wav, dtype="float32", always_2d=True)
+        wave = torch.from_numpy(data.T.copy()).unsqueeze(0)
+        return {"waveform": wave, "sample_rate": int(rate)}, str(meta.get("abc") or ""), str(meta.get("info") or "")
+
+
 def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
               voice: str = "", title: str = "", idea: str = "", memory: str = "auto",
               model: str = "auto", singer: str = "", instrumental: bool = False,
@@ -965,7 +1179,7 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
         size = spec.get("download_gb") or 4
         plan += [("download", f"Downloading the song model ({size:g} GB, once)", 120, 180)]
     plan += [("load", "Loading the song model", 40, 45)]
-    if kind in ("yue2", "native"):
+    if kind in ("yue2", "native", "mlx"):
         plan += [("compose", "Composing the song", 25),
                  ("synth", "Synthesizing the sound", 30),
                  ("decode", "Rendering the audio", 10)]
@@ -1010,7 +1224,14 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
 
                 # The song model gets the whole card, like in the workflow.
                 _make_room(99.0, keep="yue2")
-                if kind != "yue2":
+                if kind == "mlx":
+                    _drop_yue2()
+                    _drop_native()
+                    _drop_lyrics_model()
+                    _drop_sheetsage()
+                    _park_voice_models()
+                    _flush()
+                elif kind != "yue2":
                     _drop_yue2()                         # only one song model in memory
                 else:
                     _drop_native()
@@ -1019,7 +1240,14 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                                 f"the song model wants {needs_gb:.0f}). This song will be slow — "
                                 "close ComfyUI, games or video tabs next time.")
                     print(f"[studio] WARNING: {rep.note}", flush=True)
-                if kind == "ace15":
+                pipe = None
+                if kind == "mlx":
+                    if not spec["installed"]:
+                        rep.start("download")
+                        library.download_mlx_song_model(spec["variant"])
+                        _check()
+                    rep.start("load")
+                elif kind == "ace15":
                     if not spec["installed"]:
                         rep.start("download")
                         library.download_ace15()
@@ -1124,22 +1352,30 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                         unit = "steps" if total <= 256 else "tokens"
                         rep.detail(f"{min(100, round(frac * 100))}% · {int(value)}/{int(total)} {unit}")
 
-                rep.start("compose", bar=None if kind == "yue2" else step_bar)
-                if kind == "ace15":
-                    (audio, abc_score, info) = ace15_generate(
-                        pipe, sung_style, clean_lyrics or "[Instrumental]", seed=seed,
-                        seconds=120.0 if instrumental else ace15_seconds(clean_lyrics, profile["max_minutes"] * 60.0))
-                    print(f"[ACE-Step] {info}", flush=True)
-                elif kind == "native":
-                    (audio, abc_score, info) = native_generate(
-                        pipe, sung_style, clean_lyrics, seed=seed, cot=cot, score=score,
-                        max_seconds=profile["max_minutes"] * 60.0,
-                        on_stage=lambda k: rep.start(k, bar=step_bar))
-                    print(f"[YuE2] {info}", flush=True)
+                if kind == "mlx":
+                    (audio, abc_score, info) = mlx_generate(
+                        variant=spec["variant"], style=sung_style, lyrics=clean_lyrics,
+                        seed=seed, cot=cot, score=score, sample=sample,
+                        on_stage=on_yue2_stage,
+                        on_load=lambda: rep.start("load") if rep.current != "load" else None)
+                    print(f"[YuE2-MLX] {info}", flush=True)
                 else:
-                    (audio, abc_score, info) = YuE2Sampler().generate(
-                        pipeline=pipe, style=sung_style, lyrics=clean_lyrics, cot=cot,
-                        seed=seed, on_stage=on_yue2_stage, **dict(sample, abc=score or None))
+                    rep.start("compose", bar=None if kind == "yue2" else step_bar)
+                    if kind == "ace15":
+                        (audio, abc_score, info) = ace15_generate(
+                            pipe, sung_style, clean_lyrics or "[Instrumental]", seed=seed,
+                            seconds=120.0 if instrumental else ace15_seconds(clean_lyrics, profile["max_minutes"] * 60.0))
+                        print(f"[ACE-Step] {info}", flush=True)
+                    elif kind == "native":
+                        (audio, abc_score, info) = native_generate(
+                            pipe, sung_style, clean_lyrics, seed=seed, cot=cot, score=score,
+                            max_seconds=profile["max_minutes"] * 60.0,
+                            on_stage=lambda k: rep.start(k, bar=step_bar))
+                        print(f"[YuE2] {info}", flush=True)
+                    else:
+                        (audio, abc_score, info) = YuE2Sampler().generate(
+                            pipeline=pipe, style=sung_style, lyrics=clean_lyrics, cot=cot,
+                            seed=seed, on_stage=on_yue2_stage, **dict(sample, abc=score or None))
                 _check()
                 duration = _seconds(audio)
                 cut_short = "'semantic': True" in str(info)   # ran into the length ceiling
@@ -1283,7 +1519,9 @@ def _write_down_lyrics(vocals) -> list:
     from transformers import pipeline
     wave = vocals["waveform"][0].float().mean(dim=0)
     wave = torchaudio.functional.resample(wave, vocals["sample_rate"], 16000).numpy()
-    asr = pipeline("automatic-speech-recognition", model=WHISPER_ID, device=0, dtype=torch.float16)
+    asr_dev = 0 if _device.is_cuda() else ("mps" if _device.is_mps() else -1)
+    asr_dtype = torch.float16 if _device.is_cuda() else torch.float32
+    asr = pipeline("automatic-speech-recognition", model=WHISPER_ID, device=asr_dev, dtype=asr_dtype)
     word_level = True
     try:
         try:
@@ -1291,7 +1529,9 @@ def _write_down_lyrics(vocals) -> list:
             # (batch_size=4 allocates ~10 GiB of attention matrices and OOMs on 8-12 GB cards).
             out = asr(wave.copy(), chunk_length_s=30, batch_size=1, return_timestamps="word",
                       generate_kwargs={"task": "transcribe"})
-        except torch.OutOfMemoryError as oom:
+        except Exception as oom:
+            if not _device.is_oom(oom):
+                raise
             traceback.clear_frames(oom.__traceback__)
             _flush()
             word_level = False

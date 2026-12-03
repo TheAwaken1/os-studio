@@ -124,14 +124,15 @@ def load(model_name: str, vae_name: str = "YuE2-Vae", device: str = "cuda",
 
     # standalone app only: materialize DTensor/meta weights so plain .to()
     # calls (nar offload / vae decode) don't segfault torch cu130 on Windows
-    try:
-        import yue2_standalone_patch
-        yue2_standalone_patch.install()
-    except Exception as exc:  # pragma: no cover - keep engine usable
-        print(f"[studio] standalone patch skipped: {exc}")
+    if device == "cuda":
+        try:
+            import yue2_standalone_patch
+            yue2_standalone_patch.install()
+        except Exception as exc:  # pragma: no cover - keep engine usable
+            print(f"[studio] standalone patch skipped: {exc}")
 
-    _apply_windows_patch()
-    force_attention_backend(attention_backend)
+        _apply_windows_patch()
+        force_attention_backend(attention_backend)
 
     key = (model_path, vae_path, device, int(memory_budget_gib), bool(offload_ar),
            bool(offline), attention_backend, quantization)
@@ -141,7 +142,11 @@ def load(model_name: str, vae_name: str = "YuE2-Vae", device: str = "cuda",
 
     if cached is not None:
         close()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            if hasattr(torch.mps, "empty_cache"):
+                torch.mps.empty_cache()
         gc.collect()
 
     pipe = yue2.YuE2Pipeline.from_pretrained(
@@ -165,7 +170,11 @@ def close() -> None:
             pipe.close()
         except Exception:
             pass
-    torch.cuda.empty_cache()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        if hasattr(torch.mps, "empty_cache"):
+            torch.mps.empty_cache()
     gc.collect()
 
 

@@ -125,7 +125,7 @@ def spec_to_mel_torch(spec, n_fft, num_mels, sampling_rate, fmin, fmax):
     fmax_dtype_device = str(fmax) + "_" + dtype_device
     if fmax_dtype_device not in mel_basis:
         mel = librosa_mel_fn(sampling_rate, n_fft, num_mels, fmin, fmax)
-        mel_basis[fmax_dtype_device] = torch.from_numpy(mel).to(
+        mel_basis[fmax_dtype_device] = torch.from_numpy(mel).float().to(
             dtype=spec.dtype, device=spec.device
         )
     spec = torch.matmul(mel_basis[fmax_dtype_device], spec)
@@ -147,7 +147,7 @@ def mel_spectrogram_torch(
     wnsize_dtype_device = str(win_size) + "_" + dtype_device
     if fmax_dtype_device not in mel_basis:
         mel = librosa_mel_fn(sampling_rate, n_fft, num_mels, fmin, fmax)
-        mel_basis[fmax_dtype_device] = torch.from_numpy(mel).to(
+        mel_basis[fmax_dtype_device] = torch.from_numpy(mel).float().to(
             dtype=y.dtype, device=y.device
         )
     if wnsize_dtype_device not in hann_window:

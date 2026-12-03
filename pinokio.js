@@ -2,7 +2,7 @@
 module.exports = {
   version: "8.0",
   title: "OS Studio",
-  description: "Write lyrics, make songs, and sing them in your own voice. Windows / Linux, NVIDIA.",
+  description: "Write lyrics, make songs, and sing them in your own voice. Windows / Linux (NVIDIA) · macOS Apple Silicon (beta).",
   icon: "icon.svg",
   menu: async (kernel, info) => {
     const envPython = process.platform === "win32" ? "app/env/Scripts/python.exe" : "app/env/bin/python";

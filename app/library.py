@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import threading
 import time
 
@@ -787,9 +788,74 @@ def checkpoint_path(name: str) -> str:
 
 FULL_SONG_REPOS = (("m-a-p/YuE2-3B", "YuE2-3B"), ("m-a-p/YuE2-Vae", "YuE2-Vae"))
 
+# Native Apple Silicon MLX weights (4.2 GB 8-bit / 3.4 GB 4-bit AR + 8-bit NAR).
+# Avoids PyTorch MPS's 40+ GB Metal allocator blowup on macOS.
+MLX_REPO = "ahmadw/YuE2-3B-MLX"
+MLX_CODE_FILES = ("yue2_model.py", "yue2_vae.py", "generate.py")
+MLX_WEIGHT_FILES = (
+    "model.safetensors", "vae.safetensors", "config.json",
+    "vae_config.json", "qwen.tiktoken", "yue2_generation_config.json",
+)
+MLX_8BIT_MODEL = {
+    "id": "mlx-8bit", "kind": "mlx", "variant": "8bit",
+    "name": "YuE2 3B · MLX 8-bit", "note": "Apple Silicon native, near-full quality",
+    "file": "", "vram_gb": 6.5, "needs_gb": 8.0, "download_gb": 4.2,
+}
+MLX_4BIT_MODEL = {
+    "id": "mlx-4bit", "kind": "mlx", "variant": "4bit",
+    "name": "YuE2 3B · MLX 4-bit", "note": "Apple Silicon compact, for 16 GB Macs",
+    "file": "", "vram_gb": 5.0, "needs_gb": 6.0, "download_gb": 3.4,
+}
+MLX_MODELS = (MLX_8BIT_MODEL, MLX_4BIT_MODEL)
+
 
 def yue2_root() -> str:
     return os.path.abspath(CFG.get("model_roots", {}).get("yue2", os.path.join(MODELS_DIR, "YuE2")))
+
+
+def mlx_root() -> str:
+    return os.path.join(yue2_root(), "YuE2-3B-MLX")
+
+
+def mlx_variant_dir(variant: str = "8bit") -> str:
+    return os.path.join(mlx_root(), variant)
+
+
+def mlx_song_model_installed(variant: str = "8bit") -> bool:
+    root = mlx_root()
+    vdir = mlx_variant_dir(variant)
+    return (
+        all(os.path.isfile(os.path.join(root, name)) for name in MLX_CODE_FILES)
+        and all(os.path.isfile(os.path.join(vdir, name)) for name in MLX_WEIGHT_FILES)
+    )
+
+
+def download_mlx_song_model(variant: str = "8bit") -> None:
+    """Fetch the quantized Apple Silicon MLX YuE2-3B package (3.4-4.2 GB, once)."""
+    if variant not in ("8bit", "4bit", "bf16"):
+        raise ValueError(f"Unknown MLX variant '{variant}'.")
+    if mlx_song_model_installed(variant):
+        print(f"[studio] reusing {mlx_variant_dir(variant)}", flush=True)
+        return
+    from huggingface_hub import snapshot_download
+    root = mlx_root()
+    print(f"[studio] downloading {MLX_REPO} ({variant}) to {root}", flush=True)
+    snapshot_download(MLX_REPO, local_dir=root, allow_patterns=["*.py", f"{variant}/*"])
+
+
+def pick_mac_song_model(ram_gb: float | None = None) -> str:
+    """What 'Auto' means on Apple Silicon Macs: 8-bit on 24 GB+, 4-bit on 16 GB."""
+    if ram_gb is None:
+        try:
+            import device as _dev
+            ram_gb = _dev.system_ram_gb()
+        except Exception:
+            ram_gb = 24.0
+    preferred = "mlx-4bit" if ram_gb < 24 else "mlx-8bit"
+    other = "mlx-8bit" if preferred == "mlx-4bit" else "mlx-4bit"
+    if not mlx_song_model_installed(preferred.split("-", 1)[1]) and mlx_song_model_installed(other.split("-", 1)[1]):
+        return other
+    return preferred
 
 
 def full_song_model_installed() -> bool:
@@ -911,7 +977,11 @@ def download_ace15() -> None:
 
 
 def song_models() -> list[dict]:
-    models = [dict(FULL_SONG_MODEL, installed=full_song_model_installed())]
+    models: list[dict] = []
+    if sys.platform == "darwin":
+        for spec in MLX_MODELS:
+            models.append(dict(spec, installed=mlx_song_model_installed(spec["variant"])))
+    models.append(dict(FULL_SONG_MODEL, installed=full_song_model_installed()))
     try:
         files = sorted(f for f in os.listdir(os.path.join(MODELS_DIR, "checkpoints"))
                        if f.lower().startswith("yue2") and f.lower().endswith(".safetensors"))
@@ -1150,6 +1220,12 @@ def lyrics_writers() -> list[dict]:
 # ------------------------------------------------------------------ models
 def model_check() -> list[dict]:
     """What the pipeline needs on disk, for the first-run banner."""
+    if sys.platform == "darwin":
+        ok = mlx_song_model_installed("8bit") or mlx_song_model_installed("4bit")
+        return [
+            {"name": "YuE2-3B MLX (Apple Silicon song model)", "path": mlx_root(),
+             "ok": ok, "required": True},
+        ]
     yue2 = yue2_root()
     return [
         {"name": "YuE2-3B (song model)", "path": os.path.join(yue2, "YuE2-3B"),
