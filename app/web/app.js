@@ -530,6 +530,43 @@
     renderGuide();
   }
 
+  function paintVoiceTypeSeg(segId, value) {
+    const seg = $(segId);
+    if (!seg || typeof seg.querySelectorAll !== "function") return;
+    seg.querySelectorAll("[data-vtype]").forEach((btn) => {
+      const on = btn.dataset.vtype === value;
+      btn.classList.toggle("on", on);
+      btn.setAttribute("aria-checked", String(on));
+    });
+  }
+
+  async function updateVoiceType(name, recordingType) {
+    if (!name) return;
+    try {
+      const data = await api("/api/voices/" + encodeURIComponent(name), {
+        method: "PATCH",
+        body: { recording_type: recordingType },
+      });
+      state.voices = data.voices || state.voices;
+      renderVoices();
+      const pick = $("rcVoice");
+      if (pick && $("recloneDlg") && $("recloneDlg").open) {
+        const prev = pick.value;
+        pick.replaceChildren();
+        state.voices.forEach((v) => {
+          const opt = el("option", null, `${v.name} (${v.recording_type || "talking"})`);
+          opt.value = v.name;
+          pick.append(opt);
+        });
+        if (prev) pick.value = prev;
+        syncRecloneVoiceType();
+      }
+      toast(`Set "${name}" reference type to ${capital(recordingType)}.`, "ok");
+    } catch (err) {
+      toast(err.message || "Could not update voice type.", "error");
+    }
+  }
+
   function renderVoices() {
     const box = $("voiceChips");
     box.replaceChildren();
@@ -569,6 +606,11 @@
     $("voiceHint").textContent = state.voice
       ? `The song is made with the AI singer first, then re-sung in "${state.voice}". You get both versions. Reference recording: ${selected.recording_type || "talking"}.`
       : (state.voices.length ? "" : "Add your own voice from a short recording of you talking, singing, or rapping.");
+    const typeRow = $("voiceTypeRow");
+    if (typeRow) {
+      typeRow.hidden = !selected;
+      if (selected) paintVoiceTypeSeg("voiceTypeSeg", selected.recording_type || "talking");
+    }
     $("voiceInvite").hidden = state.voices.length > 0;
     renderSingers();                               // its hint depends on the chosen voice; also repaints the guide
   }
@@ -666,8 +708,9 @@
     $("btnMake").hidden = kind === "song";
     $("progress").hidden = kind !== "song";
     if (kind !== "song") { $("btnCancel").disabled = false; $("btnCancel").textContent = "Cancel"; state.stepSignature = null; }
-    $("voiceProgress").hidden = kind !== "voice";
+    $("voiceProgress").hidden = kind !== "voice" && kind !== "voice_extract";
     $("voiceTrain").disabled = running;
+    if ($("trimExtractBtn")) $("trimExtractBtn").disabled = running;
     $("btnSplit").disabled = running;
     $("btnReclone").disabled = running;
     $("rcGo").disabled = running;
@@ -682,7 +725,7 @@
       pill.dataset.state = "error"; pill.lastElementChild.textContent = "Engine failed to start";
     } else if (running) {
       pill.dataset.state = "busy";
-      pill.lastElementChild.textContent = { song: "Making a song", lyrics: "Writing lyrics", voice: "Learning a voice", style: "Making a style", split: "Splitting a song", cover: "Listening to a song", reclone: "Re-cloning voice" }[kind];
+      pill.lastElementChild.textContent = { song: "Making a song", lyrics: "Writing lyrics", voice: "Learning a voice", voice_extract: "Extracting vocals", style: "Making a style", split: "Splitting a song", cover: "Listening to a song", reclone: "Re-cloning voice" }[kind];
     } else if (state.engine === "ready") {
       pill.dataset.state = "ready"; pill.lastElementChild.textContent = "Ready";
     } else {
@@ -728,7 +771,7 @@
       $("progNote").textContent = prog.note || "You can keep this window in the background.";
       $("progNote").classList.toggle("warn", Boolean(prog.note));
       state.stepSignature = renderProgressSteps($("progSteps"), prog.steps || [], state.stepSignature);
-    } else if (job.kind === "voice") {
+    } else if (job.kind === "voice" || job.kind === "voice_extract") {
       $("vpLabel").textContent = prog.detail ? `${prog.label || "Working…"} · ${prog.detail}` : (prog.label || "Working…");
       $("vpPct").textContent = pct;
       $("vpTime").textContent = clock(job.elapsed);
@@ -767,7 +810,7 @@
     if (job.state !== "done" && job.kind === "song") { state.takeRun = null; renderTakes(); }
     if (job.state === "error") {
       toast(job.error || "That didn't work.", "error", { label: "Details", run: () => openDrawer(true) });
-      if (job.kind === "voice") { $("voiceError").textContent = job.error; $("voiceError").hidden = false; }
+      if (job.kind === "voice" || job.kind === "voice_extract") { $("voiceError").textContent = job.error; $("voiceError").hidden = false; }
       if (job.kind === "cover") { $("coverError").textContent = job.error; $("coverError").hidden = false; }
       if (job.kind === "reclone") { $("rcError").textContent = job.error; $("rcError").hidden = false; }
       if (job.kind === "lyrics" && state.lyricsBefore != null) setLyrics(state.lyricsBefore, false);
@@ -865,6 +908,30 @@
       } else {
         toast(`Re-cloned "${song.title}" in "${song.voice}". Switch between your voice and AI singer at the top of the player.`, "ok",
               song ? { label: "Listen", run: () => listenTo(song) } : undefined);
+      }
+    } else if (job.kind === "voice_extract") {
+      try {
+        const res = await fetch(job.result.url);
+        if (!res.ok) throw new Error("Could not load the extracted vocal clip.");
+        const blob = await res.blob();
+        const file = new File([blob], job.result.filename || "extracted_vocals.wav", { type: "audio/wav" });
+        trim.extracted = true;
+        state.clip = file;
+        if ($("voiceIsolate")) $("voiceIsolate").checked = false;
+        if ($("trimOrigBtn")) $("trimOrigBtn").hidden = !trim.originalClip;
+        const switchedType = $("voiceRecordingType") && $("voiceRecordingType").value === "talking";
+        if (switchedType) {
+          $("voiceRecordingType").value = "singing";
+          updateRecordingGuidance();
+        }
+        $("dropText").textContent = `${file.name} (extracted vocals · ${Math.round(job.result.seconds || 0)}s)`;
+        $("trimHint").textContent = switchedType
+          ? "Clean lead vocals extracted! Switched recording type to Singing (pick Rapping for rap tracks). Press Play selection to preview."
+          : "Clean lead vocals extracted! Press Play selection to preview, then Learn this voice.";
+        await trimLoad(file);
+        toast("Vocals extracted! Press Play selection to preview.", "ok");
+      } catch (err) {
+        voiceError(err.message || "Could not load extracted vocals.");
       }
     } else if (job.kind === "voice") {
       const fresh = await api("/api/voices");
@@ -1559,7 +1626,7 @@
       otherPages = new BroadcastChannel("os-studio-playback");
       otherPages.onmessage = (event) => {
         if (event.data && event.data.playing && event.data.page !== pageId) {
-          audio.pause(); $("voiceAudio").pause(); $("recPlay").pause();
+          audio.pause(); $("voiceAudio").pause(); $("recPlay").pause(); trimStopPlay();
         }
       };
     } catch (_) { /* older browser: each page still plays one sound at a time */ }
@@ -1568,7 +1635,7 @@
     $("recPlay").addEventListener("play", claimSpeakers);
     audio.addEventListener("play", () => {
       claimSpeakers();
-      $("voiceAudio").pause(); $("recPlay").pause();
+      $("voiceAudio").pause(); $("recPlay").pause(); trimStopPlay();
       reflectPlayback(); startTick(); renderSongs();
     });
     audio.addEventListener("pause", () => { reflectPlayback(); startTick(); renderSongs(); });   // bars settle, then the timer stops
@@ -2134,7 +2201,7 @@
   }
 
   async function startRecording() {
-    audio.pause(); $("voiceAudio").pause(); $("recPlay").pause();
+    audio.pause(); $("voiceAudio").pause(); $("recPlay").pause(); trimStopPlay();
     configureAudioSession("play-and-record");
     voiceError("");
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
@@ -2252,10 +2319,10 @@
     }
     const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "");
     const file = new File([encodeWav(mono, decoded.sampleRate)], `recording_${stamp}.wav`, { type: "audio/wav" });
-    pickClip(file, true);
+    pickClip(file, true, decoded);
     $("recPlay").src = URL.createObjectURL(file);
-    $("recPlay").hidden = false;
-    $("recHint").textContent = `${capital($("voiceRecordingType").value || "talking")} recording · ${clock(secs)}` + (secs < 30 ? " — it will work, but 30 seconds or more gives a closer match." : ". Listen back, then name the voice below.");
+    $("recPlay").hidden = true;
+    $("recHint").textContent = `${capital($("voiceRecordingType").value || "talking")} recording · ${clock(secs)}` + (secs < 30 ? " — it will work, but 30 seconds or more gives a closer match." : ". Crop below if needed, then name the voice.");
   }
 
   /* ------------------------------------------------------------ delete a voice */
@@ -2349,6 +2416,314 @@
       : download;
   }
 
+  /* ------------------------------------------------------------ voice waveform cropper */
+  const trim = { peaks: null, duration: 0, start: 0, end: 0, url: "", playing: false, timer: 0, drag: null, seq: 0, originalClip: null, extracted: false };
+  const TRIM_BARS = 220;
+  const TRIM_MIN = 10;
+
+  function trimStopPlay() {
+    trim.playing = false;
+    if (trim.timer) clearInterval(trim.timer);
+    trim.timer = 0;
+    const ta = $("recPlay");
+    if (ta && typeof ta.pause === "function") ta.pause();
+    const ph = $("trimPlayhead");
+    if (ph) ph.hidden = true;
+    const btn = $("trimPlayBtn");
+    if (btn && btn.lastElementChild) btn.lastElementChild.textContent = "Play selection";
+  }
+
+  function trimReset() {
+    trim.seq += 1;
+    trimStopPlay();
+    if (trim.url && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try { URL.revokeObjectURL(trim.url); } catch (_) { /* ignore */ }
+    }
+    trim.peaks = null; trim.duration = 0; trim.start = 0; trim.end = 0; trim.url = ""; trim.drag = null;
+    trim.originalClip = null; trim.extracted = false;
+    const ta = $("recPlay");
+    if (ta) { ta.removeAttribute("src"); }
+    const box = $("voiceTrimmer");
+    if (box) box.hidden = true;
+    if ($("trimOrigBtn")) $("trimOrigBtn").hidden = true;
+    if ($("voiceIsolate")) $("voiceIsolate").checked = false;
+    if ($("trimHint")) $("trimHint").textContent = "Drag the handles or slide the selection to crop 30–90 seconds of clean solo voice.";
+  }
+
+  function trimComputePeaks(decoded) {
+    const ch = decoded.numberOfChannels || 1;
+    const len = decoded.length || 0;
+    const bars = new Float32Array(TRIM_BARS);
+    if (!len) return bars;
+    const step = len / TRIM_BARS;
+    let maxVal = 0;
+    for (let b = 0; b < TRIM_BARS; b++) {
+      const a = Math.floor(b * step);
+      const z = Math.max(a + 1, Math.min(len, Math.floor((b + 1) * step)));
+      const stride = Math.max(1, Math.floor((z - a) / 200));
+      let sum = 0, count = 0;
+      for (let c = 0; c < ch; c++) {
+        const data = decoded.getChannelData(c);
+        for (let i = a; i < z; i += stride) {
+          const v = data[i];
+          sum += v * v;
+          count++;
+        }
+      }
+      const rms = count ? Math.sqrt(sum / count) : 0;
+      bars[b] = rms;
+      if (rms > maxVal) maxVal = rms;
+    }
+    if (maxVal > 0) {
+      for (let b = 0; b < TRIM_BARS; b++) bars[b] = Math.pow(bars[b] / maxVal, 0.72);
+    }
+    return bars;
+  }
+
+  function trimClock(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const m = Math.floor(s / 60);
+    const rem = Math.floor(s % 60);
+    return `${m}:${String(rem).padStart(2, "0")}`;
+  }
+
+  function trimSetRange(start, end) {
+    if (!trim.duration) return;
+    const minSpan = Math.min(TRIM_MIN, trim.duration);
+    let s = Math.max(0, Math.min(trim.duration - minSpan, Number(start) || 0));
+    let e = Math.max(s + minSpan, Math.min(trim.duration, Number(end) || trim.duration));
+    trim.start = s;
+    trim.end = e;
+    trimRender();
+  }
+
+  function trimApplyPreset(seconds) {
+    if (!trim.duration) return;
+    trimStopPlay();
+    const sec = Number(seconds) || 0;
+    if (!sec || sec >= trim.duration) {
+      trimSetRange(0, trim.duration);
+      return;
+    }
+    let s = trim.start;
+    if (s + sec > trim.duration) s = Math.max(0, trim.duration - sec);
+    trimSetRange(s, s + sec);
+  }
+
+  function trimRender() {
+    if (!trim.duration) return;
+    const dur = trim.duration;
+    const lp = (trim.start / dur) * 100;
+    const rp = (trim.end / dur) * 100;
+    $("trimShadeL").style.width = lp + "%";
+    $("trimShadeR").style.width = (100 - rp) + "%";
+    $("trimSel").style.left = lp + "%";
+    $("trimSel").style.width = Math.max(0.5, rp - lp) + "%";
+    $("trimHandleL").style.left = lp + "%";
+    $("trimHandleR").style.left = rp + "%";
+
+    const span = Math.max(0, trim.end - trim.start);
+    const isFull = trim.start <= 0.05 && trim.end >= dur - 0.05;
+    $("trimRange").textContent = `${trimClock(trim.start)} – ${trimClock(trim.end)}  (of ${trimClock(dur)})`;
+    const badge = $("trimBadge");
+    badge.classList.remove("good", "warn");
+    if (span < 20) {
+      badge.textContent = `${Math.round(span)}s · short (30s+ best)`;
+      badge.classList.add("warn");
+    } else if (span <= 95) {
+      badge.textContent = `${Math.round(span)}s · ideal`;
+      badge.classList.add("good");
+    } else if (span <= 185) {
+      badge.textContent = `${trimClock(span)} · good`;
+      badge.classList.add("good");
+    } else {
+      badge.textContent = `${trimClock(span)} · trim to 30–90s`;
+      badge.classList.add("warn");
+    }
+
+    const presetRoot = $("trimPresets");
+    if (presetRoot && typeof presetRoot.querySelectorAll === "function") {
+      presetRoot.querySelectorAll("[data-trim-sec]").forEach((btn) => {
+        const sec = Number(btn.dataset.trimSec) || 0;
+        btn.disabled = sec > 0 && dur < sec + 0.5;
+        const active = sec === 0 ? isFull : (!isFull && Math.abs(span - sec) < 0.6);
+        btn.classList.toggle("on", active);
+      });
+    }
+
+    const canvas = $("trimCanvas");
+    if (!canvas || typeof canvas.getContext !== "function" || !trim.peaks) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const cssW = canvas.clientWidth || 520;
+    const cssH = canvas.clientHeight || 84;
+    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, cssW, cssH);
+    const bars = trim.peaks;
+    const step = cssW / bars.length;
+    const barW = Math.max(1.2, step - 0.9);
+    const mid = cssH / 2;
+    const grad = ctx.createLinearGradient(0, 0, cssW, 0);
+    grad.addColorStop(0, "#febd49");
+    grad.addColorStop(1, "#9addd8");
+    for (let i = 0; i < bars.length; i++) {
+      const frac = (i + 0.5) / bars.length;
+      const inSel = frac >= trim.start / dur && frac <= trim.end / dur;
+      const h = Math.max(3, bars[i] * (cssH - 14));
+      ctx.fillStyle = inSel ? grad : "rgba(170, 180, 198, 0.32)";
+      ctx.fillRect(i * step, mid - h / 2, barW, h);
+    }
+    ctx.restore();
+  }
+
+  function trimTogglePlay() {
+    if (!trim.duration || !trim.url) return;
+    if (trim.playing) { trimStopPlay(); return; }
+    audio.pause(); $("voiceAudio").pause();
+    const ta = $("recPlay");
+    if (!ta || typeof ta.play !== "function") return;
+    ta.currentTime = trim.start;
+    trim.playing = true;
+    const btn = $("trimPlayBtn");
+    if (btn && btn.lastElementChild) btn.lastElementChild.textContent = "Stop preview";
+    $("trimPlayhead").hidden = false;
+    $("trimPlayhead").style.left = Math.max(0, Math.min(100, (trim.start / trim.duration) * 100)) + "%";
+    const tick = () => {
+      if (!trim.playing) return;
+      const cur = ta.currentTime || 0;
+      if (cur >= trim.end || ta.ended) { trimStopPlay(); return; }
+      $("trimPlayhead").style.left = Math.max(0, Math.min(100, (cur / trim.duration) * 100)) + "%";
+    };
+    ta.play().then(() => {
+      if (trim.playing) trim.timer = setInterval(tick, 50);
+    }).catch(() => trimStopPlay());
+  }
+
+  async function trimLoad(file, predecoded) {
+    const seq = ++trim.seq;
+    trimStopPlay();
+    if (trim.url && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try { URL.revokeObjectURL(trim.url); } catch (_) { /* ignore */ }
+      trim.url = "";
+    }
+    let decoded = predecoded || null;
+    if (!decoded) {
+      if (typeof AudioContext === "undefined" || typeof file.arrayBuffer !== "function") {
+        $("voiceTrimmer").hidden = true;
+        return;
+      }
+      try {
+        const ctx = new AudioContext();
+        decoded = await ctx.decodeAudioData(await file.arrayBuffer());
+        ctx.close().catch(() => {});
+      } catch (_) {
+        if (seq !== trim.seq) return;
+        $("voiceTrimmer").hidden = true;
+        return;
+      }
+    }
+    if (seq !== trim.seq || !decoded || !decoded.duration) return;
+    trim.duration = decoded.duration;
+    trim.peaks = trimComputePeaks(decoded);
+    if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      trim.url = URL.createObjectURL(file);
+      $("recPlay").src = trim.url;
+    }
+    $("voiceTrimmer").hidden = false;
+    if (trim.duration <= 90) {
+      trimSetRange(0, trim.duration);
+    } else {
+      // Auto-anchor a 60s window at the first active voice moment on long files.
+      let firstActive = 0;
+      for (let i = 0; i < trim.peaks.length; i++) {
+        if (trim.peaks[i] >= 0.22) { firstActive = (i / trim.peaks.length) * trim.duration; break; }
+      }
+      const start = Math.max(0, Math.min(trim.duration - 60, firstActive > 2 ? firstActive - 0.5 : 0));
+      trimSetRange(start, start + 60);
+    }
+  }
+
+  function trimWire() {
+    const waveEl = $("trimWave");
+    if (!waveEl || typeof waveEl.addEventListener !== "function") return;
+    const posToSec = (clientX) => {
+      const rect = waveEl.getBoundingClientRect();
+      if (!rect.width || !trim.duration) return 0;
+      return Math.max(0, Math.min(trim.duration, ((clientX - rect.left) / rect.width) * trim.duration));
+    };
+    const beginDrag = (mode, ev) => {
+      if (!trim.duration) return;
+      ev.preventDefault();
+      trimStopPlay();
+      const at = posToSec(ev.clientX);
+      trim.drag = { mode, anchor: at, origStart: trim.start, origEnd: trim.end };
+      if (ev.target && typeof ev.target.setPointerCapture === "function") {
+        try { ev.target.setPointerCapture(ev.pointerId); } catch (_) { /* ignore */ }
+      }
+    };
+    const moveDrag = (ev) => {
+      if (!trim.drag || !trim.duration) return;
+      const at = posToSec(ev.clientX);
+      const d = trim.drag;
+      const minSpan = Math.min(TRIM_MIN, trim.duration);
+      if (d.mode === "left") {
+        trimSetRange(Math.min(at, trim.end - minSpan), trim.end);
+      } else if (d.mode === "right") {
+        trimSetRange(trim.start, Math.max(at, trim.start + minSpan));
+      } else if (d.mode === "move") {
+        const span = d.origEnd - d.origStart;
+        const nextStart = Math.max(0, Math.min(trim.duration - span, d.origStart + (at - d.anchor)));
+        trimSetRange(nextStart, nextStart + span);
+      }
+    };
+    const endDrag = () => { trim.drag = null; };
+
+    $("trimHandleL").addEventListener("pointerdown", (ev) => beginDrag("left", ev));
+    $("trimHandleR").addEventListener("pointerdown", (ev) => beginDrag("right", ev));
+    $("trimSel").addEventListener("pointerdown", (ev) => beginDrag("move", ev));
+    waveEl.addEventListener("pointerdown", (ev) => {
+      if (ev.target === $("trimHandleL") || ev.target === $("trimHandleR") || ev.target === $("trimSel")) return;
+      if (!trim.duration) return;
+      trimStopPlay();
+      const at = posToSec(ev.clientX);
+      const span = Math.max(Math.min(TRIM_MIN, trim.duration), trim.end - trim.start);
+      const nextStart = Math.max(0, Math.min(trim.duration - span, at - span / 2));
+      trimSetRange(nextStart, nextStart + span);
+    });
+    window.addEventListener("pointermove", moveDrag);
+    window.addEventListener("pointerup", endDrag);
+    window.addEventListener("pointercancel", endDrag);
+
+    const nudge = (which, ev) => {
+      if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+      ev.preventDefault();
+      trimStopPlay();
+      const delta = (ev.key === "ArrowRight" ? 1 : -1) * (ev.shiftKey ? 5 : 1);
+      const minSpan = Math.min(TRIM_MIN, trim.duration);
+      if (which === "left") trimSetRange(Math.min(trim.end - minSpan, trim.start + delta), trim.end);
+      else trimSetRange(trim.start, Math.max(trim.start + minSpan, trim.end + delta));
+    };
+    $("trimHandleL").addEventListener("keydown", (ev) => nudge("left", ev));
+    $("trimHandleR").addEventListener("keydown", (ev) => nudge("right", ev));
+    $("trimPlayBtn").onclick = trimTogglePlay;
+    $("trimExtractBtn").onclick = extractVoiceClip;
+    $("trimOrigBtn").onclick = () => {
+      if (trim.originalClip) pickClip(trim.originalClip, false);
+    };
+    $("recPlay").addEventListener("ended", trimStopPlay);
+    const presetRoot = $("trimPresets");
+    if (presetRoot && typeof presetRoot.querySelectorAll === "function") {
+      presetRoot.querySelectorAll("[data-trim-sec]").forEach((btn) => {
+        btn.onclick = () => trimApplyPreset(btn.dataset.trimSec);
+      });
+    }
+  }
+
   /* ------------------------------------------------------------ voice dialog */
   function openVoiceDialog() {
     $("voiceError").hidden = true;
@@ -2356,21 +2731,58 @@
     $("voiceRecordingType").value = "talking";
     $("clip").value = "";
     $("drop").classList.remove("has");
-    $("dropText").textContent = "Choose a recording, or drop it here";
+    $("dropText").textContent = "Choose an MP3, WAV, or FLAC file, or drop it here";
     state.clip = null;
     recReset();
+    trimReset();
     $("voiceDlg").showModal();
   }
 
-  function pickClip(file, recorded) {
+  async function extractVoiceClip() {
+    const showError = (msg) => { $("voiceError").textContent = msg; $("voiceError").hidden = false; };
+    $("voiceError").hidden = true;
+    if (rec.on) return showError("Stop the recording first.");
+    if (!state.clip) return showError("Record your voice or choose a recording first.");
+    if (busy()) return showError("Wait for the current job to finish first.");
+    trimStopPlay();
+    let trimQuery = "";
+    if (trim.duration > 0) {
+      const span = trim.end - trim.start;
+      if (span < TRIM_MIN - 0.05) {
+        return showError("Select at least 10 seconds of audio (30–90 seconds works best).");
+      }
+      if (trim.start > 0.05 || trim.end < trim.duration - 0.05) {
+        trimQuery = `?start_s=${trim.start.toFixed(2)}&end_s=${trim.end.toFixed(2)}`;
+      }
+    }
+    try {
+      const res = await api(`/api/voices/extract${trimQuery}`, {
+        method: "POST", raw: state.clip,
+        headers: { "Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(state.clip.name || "clip.wav") },
+      });
+      state.job = { id: res.job, kind: "voice_extract", state: "running", elapsed: 0, progress: null };
+      reflectBusy();
+      poll();
+    } catch (err) {
+      showError(err.message);
+    }
+  }
+
+  function pickClip(file, recorded, predecoded) {
     if (!file) return;
+    if (!recorded) recReset();                            // a chosen file replaces a recording
     state.clip = file;
+    trim.originalClip = file;
+    trim.extracted = false;
+    if ($("trimOrigBtn")) $("trimOrigBtn").hidden = true;
+    if ($("voiceIsolate")) $("voiceIsolate").checked = !recorded;
+    if ($("trimHint")) $("trimHint").textContent = "Drag the handles or slide the selection to crop 30–90 seconds of clean solo voice.";
     voiceError("");
     $("drop").classList.toggle("has", !recorded);
-    $("dropText").textContent = recorded ? "Choose a recording, or drop it here"
+    $("dropText").textContent = recorded ? "Choose an MP3, WAV, or FLAC file, or drop it here"
       : `${file.name} · ${(file.size / 1048576).toFixed(1)} MB`;
+    trimLoad(file, predecoded);
     if (recorded) { $("voiceName").focus(); return; }
-    recReset();                                           // a chosen file replaces a recording
     if (!$("voiceName").value.trim()) {
       $("voiceName").value = file.name.replace(/\.[^.]+$/, "").replace(/[^A-Za-z0-9 _-]+/g, "_").slice(0, 40);
     }
@@ -2384,8 +2796,20 @@
     if (!state.clip) return showError("Record your voice or choose a recording first.");
     if (!name) return showError("Give the voice a name.");
     if (busy()) return showError("Wait for the current job to finish first.");
+    trimStopPlay();
+    let trimQuery = "";
+    if (trim.duration > 0) {
+      const span = trim.end - trim.start;
+      if (span < TRIM_MIN - 0.05) {
+        return showError("Select at least 10 seconds of audio (30–90 seconds works best).");
+      }
+      if (trim.start > 0.05 || trim.end < trim.duration - 0.05) {
+        trimQuery = `&start_s=${trim.start.toFixed(2)}&end_s=${trim.end.toFixed(2)}`;
+      }
+    }
+    const isolateQuery = $("voiceIsolate") && $("voiceIsolate").checked ? "&isolate_vocals=1" : "";
     try {
-      const res = await api(`/api/voices?name=${encodeURIComponent(name)}&replace=${replace ? 1 : 0}&recording_type=${encodeURIComponent($("voiceRecordingType").value)}`, {
+      const res = await api(`/api/voices?name=${encodeURIComponent(name)}&replace=${replace ? 1 : 0}&recording_type=${encodeURIComponent($("voiceRecordingType").value)}${trimQuery}${isolateQuery}`, {
         method: "POST", raw: state.clip,
         headers: { "Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(state.clip.name) },
       });
@@ -2445,6 +2869,11 @@
     updateRecloneReadouts();
   }
 
+  function syncRecloneVoiceType() {
+    const voice = state.voices.find((v) => v.name === $("rcVoice").value);
+    paintVoiceTypeSeg("rcTypeSeg", (voice && voice.recording_type) || "talking");
+  }
+
   function openRecloneDialog() {
     const song = state.current;
     if (!song || song.instrumental) return;
@@ -2463,6 +2892,7 @@
       pick.append(opt);
     });
     if (song.voice && state.voices.some((v) => v.name === song.voice)) pick.value = song.voice;
+    syncRecloneVoiceType();
     fillRecloneSettings(song.voice_settings);
     $("recloneDlg").showModal();
   }
@@ -2580,7 +3010,7 @@
     });
     $("shapeLines").addEventListener("change", () => { state.lines = Number($("shapeLines").value); renderShape(); saveDraft(); });
     $("recBtn").onclick = () => (rec.on ? stopRecording() : startRecording());
-    $("voiceDlg").addEventListener("close", recReset);
+    $("voiceDlg").addEventListener("close", () => { recReset(); trimReset(); });
     $("writer").addEventListener("change", () => { state.writer = $("writer").value; renderWriters(); saveDraft(); });
     $("songModel").addEventListener("change", () => { state.songModel = $("songModel").value; renderSongModels(); saveDraft(); });
     $("delVoiceCancel").onclick = () => $("delVoiceDlg").close();
@@ -2719,9 +3149,17 @@
       ev.preventDefault();
       togglePlayback();
     });
-    window.addEventListener("resize", () => { wave.dirty = true; drawViz(); });
+    window.addEventListener("resize", () => { wave.dirty = true; drawViz(); if (trim.duration) trimRender(); });
 
     // voice dialog
+    trimWire();
+    document.querySelectorAll("#voiceTypeSeg [data-vtype]").forEach((b) => {
+      b.onclick = () => { if (state.voice) updateVoiceType(state.voice, b.dataset.vtype); };
+    });
+    document.querySelectorAll("#rcTypeSeg [data-vtype]").forEach((b) => {
+      b.onclick = () => { const v = $("rcVoice").value; if (v) updateVoiceType(v, b.dataset.vtype); };
+    });
+    $("rcVoice").addEventListener("change", syncRecloneVoiceType);
     $("voiceRecordingType").addEventListener("change", updateRecordingGuidance);
     $("clip").addEventListener("change", () => pickClip($("clip").files[0]));
     const drop = $("drop");
@@ -2734,7 +3172,7 @@
       trainVoice(again);
     };
     $("voiceCancel").onclick = () => {
-      if (busy() && state.job.kind === "voice") api("/api/cancel", { method: "POST" }).catch(() => {});
+      if (busy() && (state.job.kind === "voice" || state.job.kind === "voice_extract")) api("/api/cancel", { method: "POST" }).catch(() => {});
       $("voiceDlg").close();
     };
   }

@@ -355,10 +355,13 @@ def _resolve_pitch_shift(voiced_ref, voiced_src, pitch_mode, pitch_shift=0.0, re
     """Choose semitone shift from source singing F0 to target voice F0.
 
     In 'octave to my range' mode, only jump by +/-12 semitones when the gap is
-    genuinely near a full octave (e.g. male <-> female, |gap| >= 9.0 st) AND
-    shifting down keeps the vocal median above a clear singable floor (~115 Hz).
-    This prevents deep baritone talking references (~90 Hz) from dropping normal
-    male singing (~190-220 Hz) a full octave into slurred sub-bass rumble.
+    genuinely near a full octave (e.g. male <-> female, |gap| >= 9.0 st):
+      - shifting down keeps the vocal median above a clear singable floor (~115 Hz),
+        preventing deep baritone references from dropping into sub-bass rumble.
+      - shifting up requires a genuine raw pitch gap (>= 7.5 st) and must not
+        overshoot the reference voice by more than ~4 semitones (1.26x), preventing
+        rough/shouty male clips + talking offset from jumping a male track +12 st
+        into chipmunk falsetto.
     """
     semitones = float(pitch_shift)
     if pitch_mode == "keep song key" or not voiced_ref.numel() or not voiced_src.numel():
@@ -367,15 +370,18 @@ def _resolve_pitch_shift(voiced_ref, voiced_src, pitch_mode, pitch_shift=0.0, re
     src_med = float(torch.median(voiced_src).item())
     if ref_med <= 0.0 or src_med <= 0.0:
         return semitones
-    gap = 12.0 * (math.log2(ref_med) - math.log2(src_med)) + float(ref_pitch_offset)
+    raw_gap = 12.0 * (math.log2(ref_med) - math.log2(src_med))
+    gap = raw_gap + float(ref_pitch_offset)
     if pitch_mode == "octave to my range":
         octaves = 0
         if gap <= -9.0:
             octaves = int(round(gap / 12.0))
             while octaves < 0 and (src_med * (2.0 ** octaves)) < 115.0:
                 octaves += 1
-        elif gap >= 9.0:
+        elif gap >= 9.0 and raw_gap >= 7.5:
             octaves = int(round(gap / 12.0))
+            while octaves > 0 and (src_med * (2.0 ** octaves)) > ref_med * 1.26:
+                octaves -= 1
         semitones += 12.0 * octaves
     else:
         semitones += gap
@@ -548,6 +554,10 @@ class SeedVC:
         f0_src = torch.from_numpy(self.rmvpe.infer_from_audio(src_16k[0], thred=0.03)).to(device)[None]
         voiced_ref, voiced_src = f0_ref[f0_ref > 1], f0_src[f0_src > 1]
         semitones = _resolve_pitch_shift(voiced_ref, voiced_src, pitch_mode, pitch_shift, ref_pitch_offset)
+        ref_hz = float(torch.median(voiced_ref).item()) if voiced_ref.numel() else 0.0
+        src_hz = float(torch.median(voiced_src).item()) if voiced_src.numel() else 0.0
+        print(f"[SongVoice] pitch analysis: ref={ref_hz:.0f}Hz, src={src_hz:.0f}Hz, "
+              f"mode='{pitch_mode}', offset={ref_pitch_offset:+.1f}st -> shift {semitones:+.1f}st", flush=True)
         f0_alt = f0_src.clone()
         f0_alt[f0_src > 1] = f0_src[f0_src > 1] * (2.0 ** (semitones / 12.0))
 

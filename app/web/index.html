@@ -296,6 +296,14 @@
         </div>
         <div class="chips" id="voiceChips"></div>
         <p class="hint" id="voiceHint"></p>
+        <div class="voice-type-row" id="voiceTypeRow" hidden>
+          <span class="voice-type-label" id="voiceTypeLabel">Reference type</span>
+          <div class="seg" id="voiceTypeSeg" role="radiogroup" aria-labelledby="voiceTypeLabel">
+            <button type="button" role="radio" data-vtype="talking">Talking</button>
+            <button type="button" role="radio" data-vtype="singing">Singing</button>
+            <button type="button" role="radio" data-vtype="rapping">Rapping</button>
+          </div>
+        </div>
         <div class="voice-preview" id="voicePreview" hidden>
           <div class="row between"><strong id="voicePreviewName"></strong><button class="link" type="button" id="voicePreviewClose">Close</button></div>
           <p class="hint">Saved recording · this is the reference voice, not a generated singing demo.</p>
@@ -584,8 +592,46 @@
     <label class="drop" id="drop">
       <input type="file" id="clip" accept="audio/*,.wav,.mp3,.flac,.ogg,.m4a">
       <svg viewBox="0 0 24 24"><path d="M12 16V5m0 0l-4 4m4-4l4 4M5 19h14"/></svg>
-      <span id="dropText">Choose a recording, or drop it here</span>
+      <span id="dropText">Choose an MP3, WAV, or FLAC file, or drop it here</span>
     </label>
+    <div class="trimmer" id="voiceTrimmer" hidden>
+      <div class="trim-head">
+        <strong id="trimRange">0:00 – 0:00</strong>
+        <span class="trim-badge" id="trimBadge">0s</span>
+      </div>
+      <div class="trim-wave" id="trimWave" role="group" aria-label="Crop voice clip waveform">
+        <canvas id="trimCanvas" width="520" height="84"></canvas>
+        <div class="trim-shade left" id="trimShadeL"></div>
+        <div class="trim-shade right" id="trimShadeR"></div>
+        <div class="trim-sel" id="trimSel" title="Drag to slide the selection window"></div>
+        <div class="trim-playhead" id="trimPlayhead" hidden></div>
+        <button type="button" class="trim-handle left" id="trimHandleL" aria-label="Crop start"></button>
+        <button type="button" class="trim-handle right" id="trimHandleR" aria-label="Crop end"></button>
+      </div>
+      <div class="trim-controls">
+        <div class="trim-actions">
+          <button type="button" class="btn small" id="trimPlayBtn">
+            <svg viewBox="0 0 24 24"><path d="M8 5.5v13l11-6.5z"/></svg><span>Play selection</span>
+          </button>
+          <button type="button" class="btn small" id="trimExtractBtn" title="Remove background music and harmonies from the selected region so you can preview the clean vocal">
+            <span>Extract vocals</span>
+          </button>
+          <button type="button" class="link" id="trimOrigBtn" hidden>Use original</button>
+        </div>
+        <div class="trim-presets" id="trimPresets" role="group" aria-label="Crop length presets">
+          <button type="button" class="chip small" data-trim-sec="30">30s</button>
+          <button type="button" class="chip small" data-trim-sec="60">60s</button>
+          <button type="button" class="chip small" data-trim-sec="90">90s</button>
+          <button type="button" class="chip small" data-trim-sec="0">Full</button>
+        </div>
+      </div>
+      <label class="autoplay-opt trim-isolate" for="voiceIsolate">
+        <input type="checkbox" id="voiceIsolate">
+        <span>Remove background music before training</span>
+        <span class="hint">Isolates clean lead vocals with BS-RoFormer + Karaoke.</span>
+      </label>
+      <p class="hint" id="trimHint">Drag the handles or slide the selection to crop 30–90 seconds of clean solo voice.</p>
+    </div>
     <label>Name this voice
       <input id="voiceName" type="text" placeholder="e.g. my voice" maxlength="40">
     </label>
@@ -657,6 +703,14 @@
     <label for="rcVoice">Voice
       <select id="rcVoice"></select>
     </label>
+    <div class="voice-type-row" id="rcTypeRow">
+      <span class="voice-type-label" id="rcTypeLabel">Reference type</span>
+      <div class="seg" id="rcTypeSeg" role="radiogroup" aria-labelledby="rcTypeLabel">
+        <button type="button" role="radio" data-vtype="talking">Talking</button>
+        <button type="button" role="radio" data-vtype="singing">Singing</button>
+        <button type="button" role="radio" data-vtype="rapping">Rapping</button>
+      </div>
+    </div>
     <label class="rc-check">
       <input type="checkbox" id="rcKeepBacking" checked>
       <span>Keep chorus harmonies &amp; backing vocals (lead-only clone)</span>

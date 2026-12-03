@@ -13,6 +13,7 @@ import argparse
 import collections
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -797,32 +798,98 @@ def api_voice_preview(name: str):
     return FileResponse(path, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
 
+def _validate_trim(start_s: float | None, end_s: float | None) -> None:
+    import math
+    if start_s is not None and (not math.isfinite(start_s) or start_s < 0):
+        raise HTTPException(400, "Trim start time must be 0 or greater.")
+    if end_s is not None and (not math.isfinite(end_s) or end_s <= 0):
+        raise HTTPException(400, "Trim end time must be greater than 0.")
+    if start_s is not None and end_s is not None and (end_s - start_s) < 10.0 - 1e-6:
+        raise HTTPException(400, "Select at least 10 seconds of audio (30–90 seconds works best).")
+
+
+def _save_uploaded_clip(data: bytes, filename_header: str, prefix: str) -> str:
+    if len(data) < 20_000:
+        raise HTTPException(400, "That clip is empty or too short.")
+    ext = os.path.splitext(filename_header or "")[1].lower()
+    if ext not in (".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".opus"):
+        ext = ".wav"
+    os.makedirs(CLIP_DIR, exist_ok=True)
+    clip = os.path.join(CLIP_DIR, f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}{ext}")
+    with open(clip, "wb") as fh:
+        fh.write(data)
+    return clip
+
+
+@app.post("/api/voices/extract")
+async def api_extract_voice(request: Request, start_s: float | None = None, end_s: float | None = None):
+    import uuid
+    _validate_trim(start_s, end_s)
+    data = await request.body()
+    raw_name = request.headers.get("x-filename", "")
+    clip = _save_uploaded_clip(data, raw_name, "extract_src")
+    token = uuid.uuid4().hex[:16]
+    out_wav = os.path.join(CLIP_DIR, f"extracted_{token}.wav")
+    stem = os.path.splitext(os.path.basename(raw_name or "clip"))[0]
+    safe_stem = library.safe_voice_name(stem)[:32] or "voice"
+
+    def run(service, job):
+        res = service.extract_voice_clip(clip, out_wav, start_seconds=start_s, end_seconds=end_s)
+        return {"url": f"/api/voices/extracted/{token}", "filename": f"{safe_stem}_vocals.wav",
+                "seconds": res["seconds"]}
+
+    return _start("voice_extract", run)
+
+
+@app.get("/api/voices/extracted/{token}")
+def api_get_extracted_voice(token: str):
+    if not re.fullmatch(r"[a-f0-9]{16}", token or ""):
+        raise HTTPException(404, "Extracted clip not found.")
+    path = os.path.join(CLIP_DIR, f"extracted_{token}.wav")
+    if not os.path.isfile(path):
+        raise HTTPException(404, "Extracted clip not found.")
+    return FileResponse(path, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/voices")
-async def api_train_voice(request: Request, name: str, replace: int = 0, recording_type: str = "talking"):
+async def api_train_voice(request: Request, name: str, replace: int = 0, recording_type: str = "talking",
+                          start_s: float | None = None, end_s: float | None = None,
+                          isolate_vocals: int = 0):
     try:
         recording_type = library.clean_voice_recording_type(recording_type)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
+    _validate_trim(start_s, end_s)
     safe = library.safe_voice_name(name)
     if not safe:
         raise HTTPException(400, "Give the voice a name.")
     if not replace and safe in [v["name"] for v in library.list_voices()]:
         raise HTTPException(409, f"A voice called '{safe}' already exists.")
     data = await request.body()
-    if len(data) < 20_000:
-        raise HTTPException(400, "That clip is empty or too short.")
-    ext = os.path.splitext(request.headers.get("x-filename", ""))[1].lower()
-    if ext not in (".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".opus"):
-        ext = ".wav"
-    os.makedirs(CLIP_DIR, exist_ok=True)
-    clip = os.path.join(CLIP_DIR, f"{safe}_{time.strftime('%Y%m%d_%H%M%S')}{ext}")
-    with open(clip, "wb") as fh:
-        fh.write(data)
+    clip = _save_uploaded_clip(data, request.headers.get("x-filename", ""), safe)
 
     def run(service, job):
-        return {"voice": service.train_voice(clip, safe, retrain=bool(replace), recording_type=recording_type)}
+        return {"voice": service.train_voice(clip, safe, retrain=bool(replace), recording_type=recording_type,
+                                             start_seconds=start_s, end_seconds=end_s,
+                                             isolate_vocals=bool(isolate_vocals))}
 
     return _start("voice", run)
+
+
+class VoiceTypeBody(BaseModel):
+    recording_type: str
+
+
+@app.patch("/api/voices/{name}")
+def api_update_voice_type(name: str, body: VoiceTypeBody):
+    try:
+        kind = library.clean_voice_recording_type(body.recording_type)
+        library.set_voice_recording_type(name, kind)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except FileNotFoundError:
+        raise HTTPException(404, "That voice is no longer on this PC.") from None
+    return {"voice": name, "recording_type": kind, "voices": library.list_voices()}
 
 
 @app.delete("/api/voices/{name}")

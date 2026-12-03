@@ -28,7 +28,7 @@ function harness(root) {
     Blob, File, URL, setTimeout() {}, clearTimeout() {},
     fetch: async (url, init) => { requests.push({ url, init }); return { ok: false, status: 400, json: async () => ({ detail: 'intercepted; no backend' }) }; } };
   const code = fs.readFileSync(path.join(root, 'web/app.js'), 'utf8');
-  vm.runInNewContext(code.replace('  boot();', '  globalThis.ui = { openVoiceDialog, recReset, startRecording, finishRecording, trainVoice, renderVoices, wire, state, rec };'), context);
+  vm.runInNewContext(code.replace('  boot();', '  globalThis.ui = { openVoiceDialog, recReset, startRecording, finishRecording, trainVoice, extractVoiceClip, updateVoiceType, pickClip, renderVoices, wire, state, rec, trim, trimSetRange, trimApplyPreset };'), context);
   return { ...context.ui, $, requests };
 }
 for (const root of roots) {
@@ -79,5 +79,45 @@ for (const root of roots) {
       h.renderVoices();
       assert.match(h.$('voiceHint').textContent, new RegExp(type || 'talking', 'i'));
     }
+  });
+  test(`${root}: waveform cropper markup, 30/60/90s presets, and trimmed request params`, async () => {
+    const html = fs.readFileSync(path.join(root, 'web/index.html'), 'utf8');
+    assert.match(html, /id="voiceTrimmer"/);
+    assert.match(html, /id="trimCanvas"/);
+    assert.match(html, /data-trim-sec="30"/);
+    assert.match(html, /data-trim-sec="60"/);
+    assert.match(html, /data-trim-sec="90"/);
+    assert.match(html, /id="trimExtractBtn"/);
+    assert.match(html, /id="voiceIsolate"/);
+    const h = harness(root);
+    h.$('voiceName').value = 'Trimmed voice';
+    h.$('voiceRecordingType').value = 'singing';
+    h.state.clip = { name: 'vocal.flac' };
+    h.$('voiceIsolate').checked = true;
+    h.trim.duration = 180;
+    h.trimSetRange(25, 85);
+    h.trimApplyPreset(60);
+    assert.equal(h.trim.start, 25);
+    assert.equal(h.trim.end, 85);
+    await h.extractVoiceClip();
+    const extReq = h.requests.at(-1);
+    const extUrl = new URL(extReq.url, 'http://ui.test');
+    assert.equal(extUrl.pathname, '/api/voices/extract');
+    assert.equal(extUrl.searchParams.get('start_s'), '25.00');
+    assert.equal(extUrl.searchParams.get('end_s'), '85.00');
+    await h.trainVoice(false);
+    const req = h.requests.at(-1);
+    const params = new URL(req.url, 'http://ui.test').searchParams;
+    assert.equal(params.get('start_s'), '25.00');
+    assert.equal(params.get('end_s'), '85.00');
+    assert.equal(params.get('isolate_vocals'), '1');
+    assert.equal(params.get('recording_type'), 'singing');
+    assert.match(html, /id="voiceTypeSeg"/);
+    assert.match(html, /id="rcTypeSeg"/);
+    await h.updateVoiceType('Trimmed voice', 'rapping');
+    const patchReq = h.requests.at(-1);
+    assert.equal(patchReq.init.method, 'PATCH');
+    assert.equal(patchReq.url, '/api/voices/Trimmed%20voice');
+    assert.deepEqual(JSON.parse(patchReq.init.body), { recording_type: 'rapping' });
   });
 }

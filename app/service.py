@@ -1678,25 +1678,122 @@ def _read_clip(path: str):
             "sample_rate": int(sr)}
 
 
+def trim_audio(audio: dict, start_seconds: float | None = None, end_seconds: float | None = None) -> dict:
+    """Losslessly slice an AUDIO dict {'waveform': [1, C, T], 'sample_rate': sr} to [start, end]."""
+    if start_seconds is None and end_seconds is None:
+        return audio
+    wave = audio["waveform"]
+    sr = int(audio["sample_rate"])
+    total = int(wave.shape[-1])
+    total_s = total / float(sr) if sr > 0 else 0.0
+    start = 0.0 if start_seconds is None else max(0.0, float(start_seconds))
+    end = total_s if end_seconds is None else min(total_s, float(end_seconds))
+    if end <= start:
+        raise ValueError("Selected trim range is empty — move the end handle after the start handle.")
+    i0 = max(0, min(total, int(round(start * sr))))
+    i1 = max(i0, min(total, int(round(end * sr))))
+    return {"waveform": wave[..., i0:i1].contiguous(), "sample_rate": sr}
+
+
+def _isolate_lead_vocals(audio: dict, rep):
+    """Strip backing music (BS-RoFormer) and backing harmonies (Karaoke RoFormer)
+    from a voice clip so Seed-VC trains only on clean solo lead vocals."""
+    from song_voice.song_voice_node import SongVoiceSplit
+
+    splitter = SongVoiceSplit()
+    rep.start("split")
+    _make_room(5.0, keep="voice")
+    (all_vocals, _music) = splitter.split(audio=audio, segment_seconds=10)
+    _check()
+
+    rep.start("lead")
+    _make_room(5.0, keep="voice")
+    (lead_vocals, _backing) = splitter.split_lead(vocals=all_vocals)
+    _park_voice_models()
+    _check()
+    return lead_vocals
+
+
+def extract_voice_clip(clip_path: str, out_path: str,
+                       start_seconds: float | None = None,
+                       end_seconds: float | None = None) -> dict:
+    """Trim a clip and extract clean solo lead vocals to `out_path` for preview/training."""
+    global _reporter
+    import torch
+
+    with _run_lock:
+        _begin()
+        rep = _reporter = Reporter([
+            ("read", "Reading your clip", 2),
+            ("split", "Removing background music", 18, 12),
+            ("lead", "Isolating lead vocals", 14, 10),
+        ])
+        try:
+            with torch.inference_mode():
+                rep.start("read")
+                audio = _read_clip(clip_path)
+                if start_seconds is not None or end_seconds is not None:
+                    audio = trim_audio(audio, start_seconds, end_seconds)
+                seconds = _seconds(audio)
+                if seconds < 10:
+                    raise ValueError(f"That clip is only {seconds:.0f} seconds long — select at least 10 seconds (30–90 seconds works best).")
+                _check()
+                lead = _isolate_lead_vocals(audio, rep)
+                _write_audio_wav(lead, out_path)
+                rep.finish()
+                return {"path": out_path, "seconds": round(_seconds(lead), 2)}
+        except Cancelled as exc:
+            _release_after_cancel(exc)
+            raise
+        except Exception as exc:
+            if _cancel.is_set():
+                _release_after_cancel(exc)
+                raise Cancelled("Cancelled") from None
+            traceback.print_exc()
+            _release_after_oom(exc)
+            raise
+        finally:
+            _flush()
+
+
 def train_voice(clip_path: str, voice_name: str, retrain: bool = False,
-                recording_type: str = "talking") -> dict:
+                recording_type: str = "talking",
+                start_seconds: float | None = None,
+                end_seconds: float | None = None,
+                isolate_vocals: bool = False) -> dict:
     """Fine-tune Seed-VC and remember the reference recording's performance type."""
     global _reporter
     recording_type = library.clean_voice_recording_type(recording_type)
     import torch
     from song_voice.song_voice_node import SongVoiceTrain
 
+    plan = [("read", "Listening to your clip", 3)]
+    if isolate_vocals:
+        plan += [("split", "Removing background music", 18, 12),
+                 ("lead", "Isolating lead vocals", 14, 10)]
+    plan += [("train", f"Learning the voice '{voice_name}'", 100)]
+
     with _run_lock:
         _begin()
-        rep = _reporter = Reporter([("read", "Listening to your clip", 3),
-                                    ("train", f"Learning the voice '{voice_name}'", 100)])
+        rep = _reporter = Reporter(plan)
         try:
             rep.start("read")
             audio = _read_clip(clip_path)
+            if start_seconds is not None or end_seconds is not None:
+                audio = trim_audio(audio, start_seconds, end_seconds)
+                print(
+                    f"[studio] trimmed voice clip to {start_seconds or 0:.1f}s–"
+                    f"{end_seconds if end_seconds is not None else _seconds(audio):.1f}s "
+                    f"({_seconds(audio):.1f}s)",
+                    flush=True,
+                )
             seconds = _seconds(audio)
             if seconds < 10:
                 raise ValueError(f"That clip is only {seconds:.0f} seconds long — use 30 seconds to 3 minutes of clean talking, singing, or rapping.")
             _check()
+            if isolate_vocals:
+                with torch.inference_mode():
+                    audio = _isolate_lead_vocals(audio, rep)
             rep.start("train")
             _make_room(10.0, keep="voice")
             with torch.inference_mode():

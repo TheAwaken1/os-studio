@@ -563,3 +563,63 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--mint); ou
 }
 .dl-group select:hover { background-color: rgba(255, 255, 255, .12); border-color: rgba(255, 255, 255, .28); }
 .dl-group select option { background: #171a21; color: var(--text); }
+
+/* ------------------------------------------------------------ voice waveform cropper */
+#voiceDlg { width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); }
+.trimmer {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 13px 14px; border: 1px solid var(--line-2); border-radius: 14px;
+  background: rgba(0, 0, 0, .28);
+}
+.trim-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+#trimRange { font-variant-numeric: tabular-nums; font-size: 13.5px; color: var(--text); }
+.trim-badge {
+  font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums;
+  padding: 3px 9px; border-radius: 999px;
+  background: rgba(255, 255, 255, .07); color: var(--muted);
+}
+.trim-badge.good { background: rgba(111, 227, 165, .14); color: #7ce6ae; }
+.trim-badge.warn { background: rgba(254, 189, 73, .16); color: var(--amber); }
+.trim-wave {
+  position: relative; height: 84px; border-radius: 10px; overflow: hidden;
+  background: #0d1016; border: 1px solid var(--line);
+  touch-action: none; user-select: none;
+}
+#trimCanvas { display: block; width: 100%; height: 100%; }
+.trim-shade {
+  position: absolute; top: 0; bottom: 0; background: rgba(7, 9, 13, .66); pointer-events: none;
+}
+.trim-shade.left { left: 0; }
+.trim-shade.right { right: 0; }
+.trim-sel {
+  position: absolute; top: 0; bottom: 0; cursor: grab;
+  border-top: 2px solid var(--amber); border-bottom: 2px solid var(--amber);
+  background: rgba(254, 189, 73, .08);
+}
+.trim-sel:active { cursor: grabbing; }
+.trim-playhead {
+  position: absolute; top: 0; bottom: 0; width: 2px; pointer-events: none;
+  background: var(--mint); box-shadow: 0 0 8px rgba(154, 221, 216, .85);
+}
+.trim-handle {
+  position: absolute; top: 0; bottom: 0; width: 16px; margin-left: -8px; padding: 0;
+  border: 0; background: transparent; cursor: ew-resize; z-index: 3;
+}
+.trim-handle::after {
+  content: ""; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  width: 6px; height: 38px; border-radius: 999px;
+  background: var(--amber); box-shadow: 0 0 0 2px #13161d; transition: transform .1s;
+}
+.trim-handle:hover::after, .trim-handle:focus-visible::after {
+  background: #ffd37a; transform: translate(-50%, -50%) scale(1.15);
+}
+.trim-controls { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.trim-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.trim-isolate { margin-top: 2px; font-size: 13px; }
+.trim-presets { display: flex; gap: 6px; flex-wrap: wrap; }
+.trim-presets .chip.small { padding: 4px 10px; font-size: 12.5px; }
+.trim-presets .chip.on { background: rgba(254, 189, 73, .16); border-color: var(--amber); color: var(--amber); }
+.trim-presets .chip:disabled { opacity: .35; cursor: not-allowed; }
+#trimHint { margin: 0; font-size: 12.5px; }
+.voice-type-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
+.voice-type-label { font-size: 13px; color: var(--muted); font-weight: 550; }
