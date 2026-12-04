@@ -440,7 +440,10 @@ class SeedVC:
             self.vocoder = vocoder.eval().to(device)
 
         whisper_dir = os.path.join(MODEL_DIR, "whisper-small")
-        whisper = WhisperModel.from_pretrained(whisper_dir, torch_dtype=torch.float16).to(device)
+        # Whisper float16 on Apple Silicon MPS (and CPU) can introduce precision drift
+        # in the semantic features; keep float16 on CUDA and float32 elsewhere.
+        whisper_dtype = torch.float16 if device.type == "cuda" else torch.float32
+        whisper = WhisperModel.from_pretrained(whisper_dir, torch_dtype=whisper_dtype).to(device)
         del whisper.decoder
         self.whisper = whisper.eval()
         self.whisper_features = AutoFeatureExtractor.from_pretrained(whisper_dir)
@@ -879,9 +882,16 @@ class SongVoiceTrain:
     DESCRIPTION = ("Fine-tune the singing model on your voice (one-time, a few minutes). "
                    "Later runs reuse the saved voice instantly unless the clip changes.")
 
-    def train(self, my_voice, voice_name, training_steps, retrain):
+    def train(self, my_voice, voice_name, training_steps, retrain,
+              batch_size=2, learning_rate=1e-5, replay_ratio=0.5, freeze_regulator=True):
         import json
         from . import voice_trainer
+        training_steps = max(50, min(5000, int(training_steps)))
+        batch_size = max(1, min(4, int(batch_size)))
+        learning_rate = max(1e-6, min(1e-3, float(learning_rate)))
+        replay_ratio = max(0.0, min(0.5, float(replay_ratio)))
+        freeze_regulator = bool(freeze_regulator)
+
         name = _safe_name(voice_name)
         voice = _voice(name)
         meta_path = os.path.join(VOICE_DIR, name + ".json")
@@ -890,7 +900,12 @@ class SongVoiceTrain:
         if not retrain and os.path.exists(voice["ckpt"]) and os.path.exists(meta_path):
             with open(meta_path, "r", encoding="utf-8") as fh:
                 meta = json.load(fh)
-            if meta.get("clip") == fingerprint and meta.get("steps") == training_steps:
+            if (meta.get("clip") == fingerprint
+                    and meta.get("steps") == training_steps
+                    and meta.get("batch_size", 2) == batch_size
+                    and abs(float(meta.get("learning_rate", 1e-5)) - learning_rate) < 1e-9
+                    and abs(float(meta.get("replay_ratio", 0.5)) - replay_ratio) < 1e-6
+                    and bool(meta.get("freeze_regulator", True)) == freeze_regulator):
                 print(f"[SongVoice] using trained voice '{name}'")
                 return (voice,)
 
@@ -902,7 +917,11 @@ class SongVoiceTrain:
         total = sum(p.numel() for p in pieces) / model.sr
         if total < 5:
             raise ValueError(f"[SongVoice] only {total:.1f}s of voice found in the clip; give it at least 10 s.")
-        print(f"[SongVoice] training '{name}' on {total:.0f}s of voice ({len(pieces)} pieces), {training_steps} steps")
+        print(
+            f"[SongVoice] training '{name}' on {total:.0f}s of voice ({len(pieces)} pieces), "
+            f"{training_steps} steps, batch={batch_size}, lr={learning_rate:g}, "
+            f"replay={int(round(replay_ratio * 100))}%, freeze_regulator={freeze_regulator}"
+        )
 
         _free_vram_for(10.0)
         pbar = comfy.utils.ProgressBar(training_steps)
@@ -922,15 +941,17 @@ class SongVoiceTrain:
         trainer = None
         with torch.inference_mode(False), torch.enable_grad():
             train_pieces = [p.clone() for p in pieces]
-            replay = [p.clone() for p in _replay_pieces(model.sr)]
+            use_replay = replay_ratio > 0 and batch_size > 1
+            replay = [p.clone() for p in _replay_pieces(model.sr)] if use_replay else None
             try:
                 with _trusted_torch_load():
-                    trainer = voice_trainer.VoiceTrainer(model, model.base_ckpt, OPENVOICE_DIR, SE_DB_PATH)
-                # Measured on a 13 s talking clip: freezing the content regulator and
-                # mixing other voices into every batch kept lyrics far clearer than the
-                # upstream recipe at the same likeness (see README).
-                trainer.train(train_pieces, training_steps, batch_size=2, on_step=on_step,
-                              replay=replay, freeze_regulator=True)
+                    trainer = voice_trainer.VoiceTrainer(
+                        model, model.base_ckpt, OPENVOICE_DIR, SE_DB_PATH, lr=learning_rate
+                    )
+                trainer.train(
+                    train_pieces, training_steps, batch_size=batch_size, on_step=on_step,
+                    replay=replay, freeze_regulator=freeze_regulator, replay_ratio=replay_ratio,
+                )
                 trainer.save(voice["ckpt"])
             finally:
                 del trainer
@@ -938,7 +959,15 @@ class SongVoiceTrain:
         import soundfile as sf
         sf.write(voice["clip"], torch.cat(pieces).numpy(), model.sr)
         with open(meta_path, "w", encoding="utf-8") as fh:
-            json.dump({"clip": fingerprint, "steps": training_steps, "seconds": round(total, 1)}, fh)
+            json.dump({
+                "clip": fingerprint,
+                "steps": training_steps,
+                "seconds": round(total, 1),
+                "batch_size": batch_size,
+                "learning_rate": learning_rate,
+                "replay_ratio": round(replay_ratio, 3),
+                "freeze_regulator": freeze_regulator,
+            }, fh)
         model.voice = "stale"   # force a reload: the file on disk may have been replaced
         return (voice,)
 

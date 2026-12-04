@@ -170,6 +170,95 @@ class VoiceTrimTests(unittest.TestCase):
         self.assertEqual(next_job["id"], 1)
         self.assertEqual(next_job["state"], "running")
 
+    def test_clean_voice_train_settings_and_replay_batching(self):
+        import library
+        from song_voice.voice_trainer import VoiceTrainer
+
+        defaults = library.clean_voice_train_settings(None)
+        self.assertEqual(defaults["training_steps"], 300)
+        self.assertEqual(defaults["batch_size"], 2)
+        self.assertAlmostEqual(defaults["learning_rate"], 1e-5)
+        self.assertAlmostEqual(defaults["replay_ratio"], 0.5)
+        self.assertTrue(defaults["freeze_regulator"])
+
+        custom = library.clean_voice_train_settings({
+            "training_steps": 1000,
+            "batch_size": 4,
+            "learning_rate": 2e-5,
+            "replay_ratio": 0.0,
+            "freeze_regulator": False,
+        })
+        self.assertEqual(custom["training_steps"], 1000)
+        self.assertEqual(custom["batch_size"], 4)
+        self.assertAlmostEqual(custom["learning_rate"], 2e-5)
+        self.assertEqual(custom["replay_ratio"], 0.0)
+        self.assertFalse(custom["freeze_regulator"])
+
+        with self.assertRaises(ValueError):
+            library.clean_voice_train_settings({"training_steps": 99999})
+        with self.assertRaises(ValueError):
+            library.clean_voice_train_settings({"batch_size": 8})
+        with self.assertRaises(ValueError):
+            library.clean_voice_train_settings({"replay_ratio": 0.9})
+
+        # Verify VoiceTrainer._batch respects replay_ratio cleanly
+        dummy = VoiceTrainer.__new__(VoiceTrainer)
+        dummy.device = torch.device("cpu")
+        dummy.svc = type("Svc", (), {"to_mel": staticmethod(lambda w: torch.zeros(1, 8, 4))})()
+        target = [torch.ones(16), torch.ones(16)]
+        replay = [torch.full((16,), -1.0)]
+        w_zero, *_ = dummy._batch(target, batch_size=2, replay=replay, replay_ratio=0.0)
+        self.assertTrue(torch.all(w_zero > 0))
+        w_half, *_ = dummy._batch(target, batch_size=2, replay=replay, replay_ratio=0.5)
+        self.assertTrue(torch.all(w_half[0] > 0) and torch.all(w_half[1] < 0))
+        w_four, *_ = dummy._batch(target, batch_size=4, replay=replay, replay_ratio=0.5)
+        self.assertEqual(int((w_four[:, 0] < 0).sum().item()), 2)
+        w_one, *_ = dummy._batch(target, batch_size=1, replay=replay, replay_ratio=0.5)
+        self.assertTrue(torch.all(w_one > 0))
+
+    def test_api_train_voice_forwards_advanced_params_and_mps_whisper_fp32(self):
+        import asyncio
+        from unittest import mock
+        from fastapi import HTTPException
+        import app as studio_app
+
+        captured = {}
+
+        class FakeReq:
+            headers = {"x-filename": "singer.wav"}
+            async def body(self):
+                return b"RIFF0000WAVE"
+
+        def fake_start(kind, fn):
+            svc = mock.MagicMock()
+            svc.train_voice.side_effect = lambda *a, **kw: captured.update(kw) or {"name": "Singer"}
+            fn(svc, {})
+            return {"job": 7}
+
+        with mock.patch.object(studio_app, "_save_uploaded_clip", return_value="clip.wav"), \
+             mock.patch.object(studio_app, "_start", side_effect=fake_start), \
+             mock.patch.object(studio_app.library, "list_voices", return_value=[]):
+            res = asyncio.run(studio_app.api_train_voice(
+                FakeReq(), name="Singer", replace=1, recording_type="singing",
+                training_steps=800, batch_size=3, learning_rate=2e-5,
+                replay_ratio=0.25, freeze_regulator=0,
+            ))
+            self.assertEqual(res["job"], 7)
+            self.assertEqual(captured["training_steps"], 800)
+            self.assertEqual(captured["batch_size"], 3)
+            self.assertAlmostEqual(captured["learning_rate"], 2e-5)
+            self.assertAlmostEqual(captured["replay_ratio"], 0.25)
+            self.assertFalse(captured["freeze_regulator"])
+
+            with self.assertRaises(HTTPException) as bad:
+                asyncio.run(studio_app.api_train_voice(
+                    FakeReq(), name="Singer", training_steps=50000
+                ))
+            self.assertEqual(bad.exception.status_code, 400)
+
+        node_src = (ROOT / "app" / "engine" / "song_voice" / "song_voice_node.py").read_text(encoding="utf-8")
+        self.assertIn('whisper_dtype = torch.float16 if device.type == "cuda" else torch.float32', node_src)
+
 
 if __name__ == "__main__":
     unittest.main()

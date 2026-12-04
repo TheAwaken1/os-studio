@@ -2019,10 +2019,27 @@ def train_voice(clip_path: str, voice_name: str, retrain: bool = False,
                 recording_type: str = "talking",
                 start_seconds: float | None = None,
                 end_seconds: float | None = None,
-                isolate_vocals: bool = False) -> dict:
+                isolate_vocals: bool = False,
+                training_steps: int | None = None,
+                batch_size: int | None = None,
+                learning_rate: float | None = None,
+                replay_ratio: float | None = None,
+                freeze_regulator: bool | None = None) -> dict:
     """Fine-tune Seed-VC and remember the reference recording's performance type."""
     global _reporter
     recording_type = library.clean_voice_recording_type(recording_type)
+    raw_train = {}
+    if training_steps is not None:
+        raw_train["training_steps"] = training_steps
+    if batch_size is not None:
+        raw_train["batch_size"] = batch_size
+    if learning_rate is not None:
+        raw_train["learning_rate"] = learning_rate
+    if replay_ratio is not None:
+        raw_train["replay_ratio"] = replay_ratio
+    if freeze_regulator is not None:
+        raw_train["freeze_regulator"] = freeze_regulator
+    cfg = library.clean_voice_train_settings(raw_train)
     import torch
     from song_voice.song_voice_node import SongVoiceTrain
 
@@ -2030,7 +2047,7 @@ def train_voice(clip_path: str, voice_name: str, retrain: bool = False,
     if isolate_vocals:
         plan += [("split", "Removing background music", 18, 12),
                  ("lead", "Isolating lead vocals", 14, 10)]
-    plan += [("train", f"Learning the voice '{voice_name}'", 100)]
+    plan += [("train", f"Learning the voice '{voice_name}'", max(60, int(cfg["training_steps"] / 3)))]
 
     with _run_lock:
         _begin()
@@ -2057,13 +2074,20 @@ def train_voice(clip_path: str, voice_name: str, retrain: bool = False,
             _make_room(10.0, keep="voice")
             with torch.inference_mode():
                 (voice,) = SongVoiceTrain().train(
-                    my_voice=audio, voice_name=voice_name,
-                    training_steps=VOICE_TRAIN_STEPS, retrain=bool(retrain))
+                    my_voice=audio,
+                    voice_name=voice_name,
+                    training_steps=cfg["training_steps"],
+                    retrain=bool(retrain),
+                    batch_size=cfg["batch_size"],
+                    learning_rate=cfg["learning_rate"],
+                    replay_ratio=cfg["replay_ratio"],
+                    freeze_regulator=cfg["freeze_regulator"],
+                )
             library.set_voice_recording_type(voice["name"], recording_type)
             _park_voice_models()
             _check()
             rep.finish()
-            return {"name": voice["name"], "recording_type": recording_type}
+            return {"name": voice["name"], "recording_type": recording_type, "train_settings": cfg}
         except Cancelled as exc:
             _release_after_cancel(exc)
             raise

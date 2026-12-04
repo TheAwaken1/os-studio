@@ -28,7 +28,7 @@ function harness(root) {
     Blob, File, URL, setTimeout() {}, clearTimeout() {},
     fetch: async (url, init) => { requests.push({ url, init }); return { ok: false, status: 400, json: async () => ({ detail: 'intercepted; no backend' }) }; } };
   const code = fs.readFileSync(path.join(root, 'web/app.js'), 'utf8');
-  vm.runInNewContext(code.replace('  boot();', '  globalThis.ui = { openVoiceDialog, recReset, startRecording, finishRecording, trainVoice, extractVoiceClip, updateVoiceType, pickClip, renderVoices, wire, state, rec, trim, trimSetRange, trimApplyPreset };'), context);
+  vm.runInNewContext(code.replace('  boot();', '  globalThis.ui = { openVoiceDialog, recReset, startRecording, finishRecording, trainVoice, extractVoiceClip, updateVoiceType, pickClip, renderVoices, wire, state, rec, trim, trimSetRange, trimApplyPreset, fillVoiceTrainSettings, getVoiceTrainSettings, VT_PRESETS };'), context);
   return { ...context.ui, $, requests };
 }
 for (const root of roots) {
@@ -119,5 +119,33 @@ for (const root of roots) {
     assert.equal(patchReq.init.method, 'PATCH');
     assert.equal(patchReq.url, '/api/voices/Trimmed%20voice');
     assert.deepEqual(JSON.parse(patchReq.init.body), { recording_type: 'rapping' });
+  });
+  test(`${root}: advanced voice training settings markup, presets, and request forwarding`, async () => {
+    const html = fs.readFileSync(path.join(root, 'web/index.html'), 'utf8');
+    for (const id of ['voiceAdv', 'vtPresets', 'vtSteps', 'vtReplay', 'vtBatch', 'vtLr', 'vtFreeze', 'vtSummary']) {
+      assert.match(html, new RegExp(`id="${id}"`), `missing #${id}`);
+    }
+    const h = harness(root);
+    h.openVoiceDialog();
+    assert.equal(h.$('vtSteps').value, '300');
+    assert.equal(h.$('vtReplay').value, '50');
+    assert.equal(h.$('vtBatch').value, '2');
+    assert.equal(h.$('vtLr').value, '1e-5');
+    assert.equal(h.$('vtFreeze').checked, true);
+    h.fillVoiceTrainSettings(h.VT_PRESETS.upstream);
+    assert.equal(h.$('vtSteps').value, '1000');
+    assert.equal(h.$('vtReplay').value, '0');
+    assert.equal(h.$('vtFreeze').checked, false);
+    assert.match(h.$('vtSummary').textContent, /2,000 target voice slices/);
+    h.$('voiceName').value = 'Singer A';
+    h.$('voiceRecordingType').value = 'singing';
+    h.state.clip = { name: 'singer.wav' };
+    await h.trainVoice(false);
+    const params = new URL(h.requests.at(-1).url, 'http://ui.test').searchParams;
+    assert.equal(params.get('training_steps'), '1000');
+    assert.equal(params.get('batch_size'), '2');
+    assert.equal(params.get('learning_rate'), '1e-5');
+    assert.equal(params.get('replay_ratio'), '0.00');
+    assert.equal(params.get('freeze_regulator'), '0');
   });
 }

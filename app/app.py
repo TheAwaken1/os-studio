@@ -884,9 +884,21 @@ def api_get_extracted_voice(token: str):
 @app.post("/api/voices")
 async def api_train_voice(request: Request, name: str, replace: int = 0, recording_type: str = "talking",
                           start_s: float | None = None, end_s: float | None = None,
-                          isolate_vocals: int = 0):
+                          isolate_vocals: int = 0,
+                          training_steps: int | None = None,
+                          batch_size: int | None = None,
+                          learning_rate: float | None = None,
+                          replay_ratio: float | None = None,
+                          freeze_regulator: int | None = None):
     try:
         recording_type = library.clean_voice_recording_type(recording_type)
+        train_cfg = library.clean_voice_train_settings({
+            "training_steps": training_steps,
+            "batch_size": batch_size,
+            "learning_rate": learning_rate,
+            "replay_ratio": replay_ratio,
+            "freeze_regulator": None if freeze_regulator is None else bool(freeze_regulator),
+        })
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
     _validate_trim(start_s, end_s)
@@ -899,9 +911,15 @@ async def api_train_voice(request: Request, name: str, replace: int = 0, recordi
     clip = _save_uploaded_clip(data, request.headers.get("x-filename", ""), safe)
 
     def run(service, job):
-        return {"voice": service.train_voice(clip, safe, retrain=bool(replace), recording_type=recording_type,
-                                             start_seconds=start_s, end_seconds=end_s,
-                                             isolate_vocals=bool(isolate_vocals))}
+        return {"voice": service.train_voice(
+            clip, safe, retrain=bool(replace), recording_type=recording_type,
+            start_seconds=start_s, end_seconds=end_s, isolate_vocals=bool(isolate_vocals),
+            training_steps=train_cfg["training_steps"],
+            batch_size=train_cfg["batch_size"],
+            learning_rate=train_cfg["learning_rate"],
+            replay_ratio=train_cfg["replay_ratio"],
+            freeze_regulator=train_cfg["freeze_regulator"],
+        )}
 
     return _start("voice", run)
 

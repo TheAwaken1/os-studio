@@ -603,8 +603,17 @@
     add.onclick = openVoiceDialog;
     box.append(add);
     const selected = state.voices.find((voice) => voice.name === state.voice);
+    let voiceTrainNote = "";
+    if (selected && selected.steps != null) {
+      const bits = [`${selected.steps} steps`];
+      if (selected.batch_size != null) bits.push(`batch ${selected.batch_size}`);
+      if (selected.replay_ratio != null) bits.push(`${Math.round(selected.replay_ratio * 100)}% replay`);
+      if (selected.learning_rate != null) bits.push(`lr ${Number(selected.learning_rate).toExponential().replace(/\.?0+e/, "e").replace("e-0", "e-")}`);
+      if (selected.freeze_regulator === false) bits.push("regulator unfrozen");
+      voiceTrainNote = ` · Trained: ${bits.join(", ")}.`;
+    }
     $("voiceHint").textContent = state.voice
-      ? `The song is made with the AI singer first, then re-sung in "${state.voice}". You get both versions. Reference recording: ${selected.recording_type || "talking"}.`
+      ? `The song is made with the AI singer first, then re-sung in "${state.voice}". You get both versions. Reference recording: ${selected.recording_type || "talking"}.${voiceTrainNote}`
       : (state.voices.length ? "" : "Add your own voice from a short recording of you talking, singing, or rapping.");
     const typeRow = $("voiceTypeRow");
     if (typeRow) {
@@ -2725,6 +2734,79 @@
   }
 
   /* ------------------------------------------------------------ voice dialog */
+  const VT_DEFAULTS = {
+    training_steps: 300, batch_size: 2, replay_ratio: 0.5, learning_rate: 1e-5, freeze_regulator: true,
+  };
+  const VT_PRESETS = {
+    default: { training_steps: 300, batch_size: 2, replay_ratio: 0.5, learning_rate: 1e-5, freeze_regulator: true },
+    singing: { training_steps: 800, batch_size: 2, replay_ratio: 0.25, learning_rate: 1e-5, freeze_regulator: false },
+    upstream: { training_steps: 1000, batch_size: 2, replay_ratio: 0.0, learning_rate: 1e-5, freeze_regulator: false },
+  };
+
+  function getVoiceTrainSettings() {
+    const stepsEl = $("vtSteps");
+    const replayEl = $("vtReplay");
+    const batchEl = $("vtBatch");
+    const lrEl = $("vtLr");
+    const freezeEl = $("vtFreeze");
+    const steps = stepsEl && stepsEl.value !== "" ? Number(stepsEl.value) : VT_DEFAULTS.training_steps;
+    const replayPct = replayEl && replayEl.value !== "" ? Number(replayEl.value) : VT_DEFAULTS.replay_ratio * 100;
+    const batch = batchEl && batchEl.value !== "" ? Number(batchEl.value) : VT_DEFAULTS.batch_size;
+    const lr = lrEl && lrEl.value !== "" ? Number(lrEl.value) : VT_DEFAULTS.learning_rate;
+    const freeze = freezeEl && typeof freezeEl.checked === "boolean" ? freezeEl.checked : VT_DEFAULTS.freeze_regulator;
+    return {
+      training_steps: Number.isFinite(steps) && steps > 0 ? Math.round(steps) : VT_DEFAULTS.training_steps,
+      batch_size: Number.isFinite(batch) && batch >= 1 ? Math.round(batch) : VT_DEFAULTS.batch_size,
+      replay_ratio: Number.isFinite(replayPct) ? Math.max(0, Math.min(0.5, Math.round(replayPct) / 100)) : VT_DEFAULTS.replay_ratio,
+      learning_rate: Number.isFinite(lr) && lr > 0 ? lr : VT_DEFAULTS.learning_rate,
+      freeze_regulator: Boolean(freeze),
+    };
+  }
+
+  const fmtLr = (v) => Number(v).toExponential().replace(/\.?0+e/, "e").replace("e-0", "e-");
+
+  function updateVoiceTrainReadouts() {
+    const s = getVoiceTrainSettings();
+    const replayPct = Math.round(s.replay_ratio * 100);
+    if ($("vtStepsVal")) $("vtStepsVal").textContent = String(s.training_steps);
+    if ($("vtReplayVal")) $("vtReplayVal").textContent = replayPct === 0 ? "0% (target only)" : `${replayPct}%`;
+    const setFill = (id, val, lo, hi) => {
+      const elNode = $(id);
+      if (elNode && elNode.style && typeof elNode.style.setProperty === "function") {
+        elNode.style.setProperty("--p", ((val - lo) / (hi - lo) * 100) + "%");
+      }
+    };
+    setFill("vtSteps", s.training_steps, 100, 3000);
+    setFill("vtReplay", replayPct, 0, 50);
+    const replaySlots = s.batch_size > 1 ? Math.min(s.batch_size - 1, s.replay_ratio * s.batch_size) : 0;
+    const targetPerStep = s.batch_size - replaySlots;
+    const totalTarget = Math.round(s.training_steps * targetPerStep);
+    if ($("vtSummary")) {
+      $("vtSummary").textContent = `~${totalTarget.toLocaleString()} target voice slices (${targetPerStep.toFixed(targetPerStep % 1 ? 1 : 0)}/step × ${s.training_steps} steps · lr ${fmtLr(s.learning_rate)} · regulator ${s.freeze_regulator ? "frozen" : "trainable"})`;
+    }
+    const presetRoot = $("vtPresets");
+    if (presetRoot && typeof presetRoot.querySelectorAll === "function") {
+      presetRoot.querySelectorAll("[data-vt-preset]").forEach((btn) => {
+        const p = VT_PRESETS[btn.dataset.vtPreset];
+        const on = Boolean(p && p.training_steps === s.training_steps && p.batch_size === s.batch_size
+          && Math.abs(p.replay_ratio - s.replay_ratio) < 0.005
+          && Math.abs(p.learning_rate - s.learning_rate) < 1e-9
+          && p.freeze_regulator === s.freeze_regulator);
+        btn.classList.toggle("on", on);
+      });
+    }
+  }
+
+  function fillVoiceTrainSettings(src) {
+    const s = { ...VT_DEFAULTS, ...(src || {}) };
+    if ($("vtSteps")) $("vtSteps").value = String(s.training_steps);
+    if ($("vtReplay")) $("vtReplay").value = String(Math.round(s.replay_ratio * 100));
+    if ($("vtBatch")) $("vtBatch").value = String(s.batch_size);
+    if ($("vtLr")) $("vtLr").value = fmtLr(s.learning_rate);
+    if ($("vtFreeze")) $("vtFreeze").checked = Boolean(s.freeze_regulator);
+    updateVoiceTrainReadouts();
+  }
+
   function openVoiceDialog() {
     $("voiceError").hidden = true;
     $("voiceName").value = "";
@@ -2735,6 +2817,8 @@
     state.clip = null;
     recReset();
     trimReset();
+    fillVoiceTrainSettings(VT_DEFAULTS);
+    if ($("voiceAdv")) $("voiceAdv").open = false;
     $("voiceDlg").showModal();
   }
 
@@ -2808,8 +2892,10 @@
       }
     }
     const isolateQuery = $("voiceIsolate") && $("voiceIsolate").checked ? "&isolate_vocals=1" : "";
+    const vt = getVoiceTrainSettings();
+    const trainQuery = `&training_steps=${vt.training_steps}&batch_size=${vt.batch_size}&learning_rate=${encodeURIComponent(fmtLr(vt.learning_rate))}&replay_ratio=${vt.replay_ratio.toFixed(2)}&freeze_regulator=${vt.freeze_regulator ? 1 : 0}`;
     try {
-      const res = await api(`/api/voices?name=${encodeURIComponent(name)}&replace=${replace ? 1 : 0}&recording_type=${encodeURIComponent($("voiceRecordingType").value)}${trimQuery}${isolateQuery}`, {
+      const res = await api(`/api/voices?name=${encodeURIComponent(name)}&replace=${replace ? 1 : 0}&recording_type=${encodeURIComponent($("voiceRecordingType").value)}${trimQuery}${isolateQuery}${trainQuery}`, {
         method: "POST", raw: state.clip,
         headers: { "Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(state.clip.name) },
       });
@@ -3153,6 +3239,22 @@
 
     // voice dialog
     trimWire();
+    ["vtSteps", "vtReplay", "vtBatch", "vtLr", "vtFreeze"].forEach((id) => {
+      if ($(id)) {
+        $(id).addEventListener("input", updateVoiceTrainReadouts);
+        $(id).addEventListener("change", updateVoiceTrainReadouts);
+      }
+    });
+    const vtPresetRoot = $("vtPresets");
+    if (vtPresetRoot && typeof vtPresetRoot.querySelectorAll === "function") {
+      vtPresetRoot.querySelectorAll("[data-vt-preset]").forEach((btn) => {
+        btn.onclick = () => {
+          const preset = VT_PRESETS[btn.dataset.vtPreset];
+          if (preset) fillVoiceTrainSettings(preset);
+        };
+      });
+    }
+    fillVoiceTrainSettings(VT_DEFAULTS);
     document.querySelectorAll("#voiceTypeSeg [data-vtype]").forEach((b) => {
       b.onclick = () => { if (state.voice) updateVoiceType(state.voice, b.dataset.vtype); };
     });

@@ -635,6 +635,46 @@
     <label>Name this voice
       <input id="voiceName" type="text" placeholder="e.g. my voice" maxlength="40">
     </label>
+    <details class="adv" id="voiceAdv">
+      <summary>Advanced training settings</summary>
+      <div class="vt-presets" id="vtPresets" role="group" aria-label="Training presets">
+        <button type="button" class="chip small on" data-vt-preset="default">Default (300)</button>
+        <button type="button" class="chip small" data-vt-preset="singing">Singing (800)</button>
+        <button type="button" class="chip small" data-vt-preset="upstream">Upstream Seed-VC (1000)</button>
+      </div>
+      <div class="rc-grid">
+        <label>Training steps <span class="rc-val" id="vtStepsVal">300</span>
+          <input type="range" id="vtSteps" min="100" max="3000" step="50" value="300">
+          <span class="hint small">300 = fast &amp; safe. 800–1200 for clean 30–90s singing clips.</span>
+        </label>
+        <label>Replay ratio <span class="rc-val" id="vtReplayVal">50%</span>
+          <input type="range" id="vtReplay" min="0" max="50" step="5" value="50">
+          <span class="hint small">Other voices mixed in. 0% = pure target voice (upstream Seed-VC).</span>
+        </label>
+        <label for="vtBatch">Batch size
+          <select id="vtBatch">
+            <option value="1">1</option>
+            <option value="2" selected>2 (default)</option>
+            <option value="3">3</option>
+            <option value="4">4</option>
+          </select>
+        </label>
+        <label for="vtLr">Learning rate
+          <select id="vtLr">
+            <option value="5e-6">5e-6 (gentle)</option>
+            <option value="1e-5" selected>1e-5 (default)</option>
+            <option value="2e-5">2e-5 (faster)</option>
+            <option value="5e-5">5e-5 (aggressive)</option>
+          </select>
+        </label>
+      </div>
+      <label class="rc-check">
+        <input type="checkbox" id="vtFreeze" checked>
+        <span>Freeze length regulator</span>
+      </label>
+      <p class="hint small rc-sub">Keep checked for clearer words on short talking clips; uncheck (upstream Seed-VC) to let the model learn more singing phrasing &amp; timbre.</p>
+      <p class="hint small vt-summary" id="vtSummary"></p>
+    </details>
     <p class="error" id="voiceError" hidden></p>
     <div class="progress" id="voiceProgress" hidden>
       <div class="progress-head"><strong id="vpLabel">Starting…</strong>

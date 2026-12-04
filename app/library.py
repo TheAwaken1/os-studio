@@ -649,6 +649,48 @@ def clean_voice_settings(raw: dict | None) -> dict:
     return out
 
 
+VOICE_TRAIN_DEFAULTS = {
+    "training_steps": 300,
+    "batch_size": 2,
+    "learning_rate": 1e-5,
+    "replay_ratio": 0.5,
+    "freeze_regulator": True,
+}
+
+
+def clean_voice_train_settings(raw: dict | None) -> dict:
+    """Validate and normalize Seed-VC voice training hyperparameters, filling defaults."""
+    import math
+    out = dict(VOICE_TRAIN_DEFAULTS)
+    if not raw:
+        return out
+    if not isinstance(raw, dict):
+        raise ValueError("Training settings must be an object.")
+    if "freeze_regulator" in raw and raw["freeze_regulator"] is not None:
+        v = raw["freeze_regulator"]
+        if isinstance(v, str):
+            out["freeze_regulator"] = v.strip().lower() not in ("0", "false", "no", "off", "")
+        else:
+            out["freeze_regulator"] = bool(v)
+
+    def _num(key, lo, hi, as_int=False, digits=6):
+        if key not in raw or raw[key] is None:
+            return
+        try:
+            val = float(raw[key])
+        except (TypeError, ValueError):
+            raise ValueError(f"Invalid value for {key}.") from None
+        if not math.isfinite(val) or val < lo or val > hi:
+            raise ValueError(f"{key} must be between {lo} and {hi}.")
+        out[key] = int(round(val)) if as_int else round(val, digits)
+
+    _num("training_steps", 50, 3000, as_int=True)
+    _num("batch_size", 1, 4, as_int=True)
+    _num("learning_rate", 1e-6, 5e-4, digits=8)
+    _num("replay_ratio", 0.0, 0.5, digits=3)
+    return out
+
+
 def clean_voice_recording_type(recording_type: str) -> str:
     if recording_type not in VOICE_RECORDING_TYPES:
         raise ValueError("Choose Talking, Singing, or Rapping for the recording type.")
@@ -710,6 +752,11 @@ def list_voices() -> list[dict]:
             info["seconds"] = meta.get("seconds")
             kind = meta.get("recording_type", "talking")
             info["recording_type"] = kind if kind in VOICE_RECORDING_TYPES else "talking"
+            if meta.get("steps") is not None:
+                info["steps"] = meta.get("steps")
+            for k in ("batch_size", "learning_rate", "replay_ratio", "freeze_regulator"):
+                if k in meta:
+                    info[k] = meta[k]
             voices.append(info)
     return voices
 

@@ -49,7 +49,7 @@ def chop_clip(wave, sr, min_s=3.0, max_s=10.0, top_db=40):
 
 
 class VoiceTrainer:
-    def __init__(self, seed_vc, base_ckpt, openvoice_dir, se_db_path):
+    def __init__(self, seed_vc, base_ckpt, openvoice_dir, se_db_path, lr=1e-5):
         from modules.commons import build_model, load_checkpoint, recursive_munch
         from modules.openvoice.api import ToneColorConverter
         from optimizers import build_optimizer
@@ -61,18 +61,22 @@ class VoiceTrainer:
                                               ignore_modules=[], is_distributed=False)
         for key in self.model:
             self.model[key].to(self.device)
-        self.optimizer = build_optimizer({k: self.model[k] for k in self.model}, lr=1e-5)
+        self.optimizer = build_optimizer({k: self.model[k] for k in self.model}, lr=float(lr))
 
         self.converter = ToneColorConverter(os.path.join(openvoice_dir, "config.json"), device=str(self.device))
         self.converter.load_ckpt(os.path.join(openvoice_dir, "checkpoint.pth"))
         self.converter.model.eval()
         self.se_db = torch.load(se_db_path, map_location="cpu")
 
-    def _batch(self, pieces, batch_size, replay=None):
+    def _batch(self, pieces, batch_size, replay=None, replay_ratio=0.5):
         chosen = random.sample(pieces, batch_size) if len(pieces) >= batch_size else \
             [random.choice(pieces) for _ in range(batch_size)]
-        if replay and batch_size > 1:
-            chosen[-1] = random.choice(replay)
+        if replay and batch_size > 1 and replay_ratio > 0:
+            expected = float(replay_ratio) * batch_size
+            n_replay = int(expected) + (1 if random.random() < (expected - int(expected)) else 0)
+            n_replay = min(n_replay, batch_size - 1)
+            for idx in range(1, n_replay + 1):
+                chosen[-idx] = random.choice(replay)
         mels = [self.svc.to_mel(p[None].to(self.device))[0] for p in chosen]
         n = len(chosen)
         max_w = max(p.numel() for p in chosen)
@@ -141,20 +145,20 @@ class VoiceTrainer:
             self.optimizer.scheduler(key=key)
         return loss.item()
 
-    def train(self, pieces, steps, batch_size=2, on_step=None, replay=None, freeze_regulator=True):
-        """replay: clips of other voices mixed into every batch so the model keeps
-        handling general content. freeze_regulator: leave the words->content
+    def train(self, pieces, steps, batch_size=2, on_step=None, replay=None, freeze_regulator=True, replay_ratio=0.5):
+        """replay: clips of other voices mixed into batches at replay_ratio so the model
+        keeps handling general content. freeze_regulator: leave the words->content
         mapping untouched and learn only timbre (the DiT)."""
-        self.freeze_regulator = freeze_regulator
-        self.model.length_regulator.requires_grad_(not freeze_regulator)
+        self.freeze_regulator = bool(freeze_regulator)
+        self.model.length_regulator.requires_grad_(not self.freeze_regulator)
         for key in self.model:
             self.model[key].train()
-        if freeze_regulator:
+        if self.freeze_regulator:
             self.model.length_regulator.eval()
         self.model.cfm.estimator.setup_caches(max_batch_size=batch_size, max_seq_length=8192)
         ema = None
         for i in range(steps):
-            loss = self.step(*self._batch(pieces, batch_size, replay))
+            loss = self.step(*self._batch(pieces, batch_size, replay, replay_ratio=replay_ratio))
             ema = loss if ema is None else ema * 0.95 + loss * 0.05
             if on_step is not None:
                 on_step(i + 1, ema)
