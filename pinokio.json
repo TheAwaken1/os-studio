@@ -1,6 +1,6 @@
 {
   "title": "OS Studio",
-  "description": "Local lyrics, song generation, timed lyrics and your own singing voice. Windows / Linux (NVIDIA) · macOS Apple Silicon (beta).",
+  "description": "Local lyrics, song generation, timed lyrics and your own singing voice. Windows / Linux (NVIDIA) · macOS Apple Silicon (MLX).",
   "icon": "icon.svg",
   "platform": [
     "win32",

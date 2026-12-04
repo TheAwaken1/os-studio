@@ -136,6 +136,40 @@ class VoiceTrimTests(unittest.TestCase):
                     studio_app.api_update_voice_type("Missing", studio_app.VoiceTypeBody(recording_type="singing"))
                 self.assertEqual(missing.exception.status_code, 404)
 
+    def test_interrupt_processing_exception_marks_job_cancelled_and_unlocks_queue(self):
+        from unittest import mock
+        import app as studio_app
+
+        class InterruptProcessingException(BaseException):
+            pass
+
+        # 1. service.train_voice converts BaseException InterruptProcessingException -> Cancelled
+        sr = 44100
+        audio = {"waveform": torch.zeros(1, 2, sr * 20), "sample_rate": sr}
+        released = []
+        with mock.patch.object(service, "_read_clip", return_value=audio), \
+             mock.patch.object(service, "_make_room"), \
+             mock.patch.object(service, "_release_after_cancel", side_effect=lambda e: released.append(e)), \
+             mock.patch("song_voice.song_voice_node.SongVoiceTrain.train", side_effect=InterruptProcessingException()):
+            with self.assertRaises(service.Cancelled):
+                service.train_voice("clip.wav", "TestVoice")
+        self.assertEqual(len(released), 1)
+
+        # 2. app.Jobs._run marks InterruptProcessingException as cancelled so a new job can start at once
+        jobs = studio_app.Jobs()
+        job = {"id": 1, "kind": "voice", "state": "running", "started": 0.0,
+               "ended": None, "partial": None, "result": None, "error": None}
+        jobs.job = job
+        with mock.patch.object(studio_app.ENGINE, "get", return_value=mock.MagicMock()):
+            jobs._run(job, lambda _svc, _j: (_ for _ in ()).throw(InterruptProcessingException()))
+        self.assertEqual(job["state"], "cancelled")
+        self.assertIsNotNone(job["ended"])
+        # Starting a new job must not raise Busy!
+        with mock.patch.object(studio_app.threading, "Thread"):
+            next_job = jobs.start("voice", lambda _svc, _j: {"ok": True})
+        self.assertEqual(next_job["id"], 1)
+        self.assertEqual(next_job["state"], "running")
+
 
 if __name__ == "__main__":
     unittest.main()

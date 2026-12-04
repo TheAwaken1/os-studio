@@ -218,13 +218,18 @@ class Jobs:
             service = ENGINE.get()
             job["result"] = fn(service, job)
             job["state"] = "done"
-        except Exception as exc:
-            if type(exc).__name__ == "Cancelled":
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                job["state"] = "cancelled"
+                raise
+            if type(exc).__name__ in ("Cancelled", "InterruptProcessingException"):
                 job["state"] = "cancelled"
             else:
                 job["state"], job["error"] = "error", friendly_error(exc)
                 print(f"[studio] {job['kind']} failed: {type(exc).__name__}: {exc}", flush=True)
         finally:
+            if job["state"] == "running":
+                job["state"] = "error"
             job["ended"] = time.time()
 
     def snapshot(self):

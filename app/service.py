@@ -563,8 +563,10 @@ def write_lyrics(idea: str, on_text=None, writer: str = "", structure=None, line
         except Cancelled as exc:
             _release_after_cancel(exc)
             raise
-        except Exception as exc:
-            if _cancel.is_set():
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            if type(exc).__name__ == "InterruptProcessingException" or _cancel.is_set():
                 _release_after_cancel(exc)
                 raise Cancelled("Cancelled") from None
             traceback.print_exc()
@@ -646,8 +648,10 @@ def write_style(idea: str, engine: str = "yue2", writer: str = "") -> dict:
         except Cancelled as exc:
             _release_after_cancel(exc)
             raise
-        except Exception as exc:
-            if _cancel.is_set():
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            if type(exc).__name__ == "InterruptProcessingException" or _cancel.is_set():
                 _release_after_cancel(exc)
                 raise Cancelled("Cancelled") from None
             traceback.print_exc()
@@ -1453,8 +1457,10 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
         except Cancelled as exc:
             _release_after_cancel(exc)
             raise
-        except Exception as exc:
-            if _cancel.is_set():
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            if type(exc).__name__ == "InterruptProcessingException" or _cancel.is_set():
                 _release_after_cancel(exc)
                 raise Cancelled("Cancelled") from None
             traceback.print_exc()
@@ -1659,9 +1665,11 @@ def analyze_cover(audio_path: str, name: str, lyrics: str = "transcribe", song_i
             _drop_sheetsage()
             _release_after_cancel(exc)
             raise
-        except Exception as exc:
+        except BaseException as exc:
             _drop_sheetsage()
-            if _cancel.is_set():
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            if type(exc).__name__ == "InterruptProcessingException" or _cancel.is_set():
                 _release_after_cancel(exc)
                 raise Cancelled("Cancelled") from None
             traceback.print_exc()
@@ -1715,9 +1723,16 @@ def split_song(sid: str) -> dict:
                 except OSError:
                     pass
             raise
-        except Exception as exc:
-            if _cancel.is_set():
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            if type(exc).__name__ == "InterruptProcessingException" or _cancel.is_set():
                 _release_after_cancel(exc)
+                for ext in (".instrumental.mp3", ".vocals.mp3", ".instrumental.flac", ".vocals.flac"):
+                    try:
+                        os.remove(library.sidecar(mp3, ext))
+                    except OSError:
+                        pass
                 raise Cancelled("Cancelled") from None
             traceback.print_exc()
             _release_after_oom(exc)
@@ -1890,8 +1905,10 @@ def reclone_song(sid: str, voice: str, voice_settings: dict | None = None) -> di
         except Cancelled as exc:
             _release_after_cancel(exc)
             raise
-        except Exception as exc:
-            if _cancel.is_set():
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            if type(exc).__name__ == "InterruptProcessingException" or _cancel.is_set():
                 _release_after_cancel(exc)
                 raise Cancelled("Cancelled") from None
             traceback.print_exc()
@@ -1985,8 +2002,10 @@ def extract_voice_clip(clip_path: str, out_path: str,
         except Cancelled as exc:
             _release_after_cancel(exc)
             raise
-        except Exception as exc:
-            if _cancel.is_set():
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            if type(exc).__name__ == "InterruptProcessingException" or _cancel.is_set():
                 _release_after_cancel(exc)
                 raise Cancelled("Cancelled") from None
             traceback.print_exc()
@@ -2048,8 +2067,10 @@ def train_voice(clip_path: str, voice_name: str, retrain: bool = False,
         except Cancelled as exc:
             _release_after_cancel(exc)
             raise
-        except Exception as exc:
-            if _cancel.is_set():
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            if type(exc).__name__ == "InterruptProcessingException" or _cancel.is_set():
                 _release_after_cancel(exc)
                 raise Cancelled("Cancelled") from None
             traceback.print_exc()
