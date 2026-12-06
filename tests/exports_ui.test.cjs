@@ -11,8 +11,9 @@ test('v1.5 export format picker, ABC download buttons, and opt-in autoplay marku
   for (const id of ['dlFormat', 'dlMp3', 'dlAbc', 'coverDlAbc', 'chkAutoplay']) {
     assert.match(html, new RegExp(`id="${id}"`), `Missing #${id}`);
   }
-  for (const fmt of ['mp3', 'wav', 'flac', 'ogg']) {
+  for (const fmt of ['mp3', 'm4a', 'wav', 'flac', 'ogg']) {
     assert.match(html, new RegExp(`value="${fmt}"`), `Missing format option ${fmt}`);
+    assert.match(js, new RegExp(`"${fmt}"`), `Missing format ${fmt} in app.js`);
   }
   // Autoplay checkbox must be off by default (no checked attribute)
   const chkTag = html.match(/<input[^>]*id="chkAutoplay"[^>]*>/i);

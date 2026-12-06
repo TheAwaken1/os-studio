@@ -790,18 +790,30 @@ def api_song_viz(sid: str, v: str = ""):
 @app.get("/media/{sid}")
 def media(sid: str, v: str = "", dl: int = 0, format: str = "mp3"):
     fmt = (format or "mp3").strip().lower()
-    if fmt not in ("mp3", "wav", "flac", "ogg"):
-        raise HTTPException(400, "Supported audio formats are mp3, wav, flac, and ogg.")
+    if fmt not in ("mp3", "m4a", "wav", "flac", "ogg"):
+        raise HTTPException(400, "Supported audio formats are mp3, m4a, wav, flac, and ogg.")
     try:
         base = library.song_path(sid)
     except FileNotFoundError:
         raise HTTPException(404, "That song is no longer on disk.") from None
     mp3_path = library.version_path(base, v)
-    if fmt == "mp3":
-        return FileResponse(mp3_path, media_type="audio/mpeg",
-                            filename=os.path.basename(mp3_path) if dl else None)
-    src = library.lossless_path(base, v) or mp3_path
     dl_name = os.path.splitext(os.path.basename(mp3_path))[0] + "." + fmt
+    if fmt == "mp3":
+        if not dl:
+            return FileResponse(mp3_path, media_type="audio/mpeg")
+        import mp3_save
+        if mp3_save.mp3_has_id3_header(mp3_path):
+            return FileResponse(mp3_path, media_type="audio/mpeg",
+                                filename=os.path.basename(mp3_path))
+        # Upgrade legacy raw headerless lameenc MP3s on download so they carry ID3v2.3 + LAME Info headers.
+        src = library.lossless_path(base, v) or mp3_path
+        try:
+            data, mime, _ext = mp3_save.export_audio_bytes(src, "mp3")
+            return Response(content=data, media_type=mime, headers=_download_header(dl_name))
+        except Exception:
+            return FileResponse(mp3_path, media_type="audio/mpeg",
+                                filename=os.path.basename(mp3_path))
+    src = library.lossless_path(base, v) or mp3_path
     if fmt == "flac" and src.lower().endswith(".flac"):
         return FileResponse(src, media_type="audio/flac",
                             filename=dl_name if dl else None)

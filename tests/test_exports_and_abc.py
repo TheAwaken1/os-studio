@@ -1,4 +1,4 @@
-"""Unit tests for lossless FLAC masters, WAV/FLAC/OGG export, ABC score downloads, and sidecar cleanup."""
+"""Unit tests for lossless FLAC masters, MP3/M4A/WAV/FLAC/OGG export, ABC score downloads, and sidecar cleanup."""
 import io
 import os
 import sys
@@ -7,10 +7,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import av
 import numpy as np
 import soundfile as sf
 import torch
 from fastapi import HTTPException
+from fastapi.responses import FileResponse
 
 APP = Path(__file__).resolve().parents[1] / "app"
 for p in (str(APP / "shims"), str(APP / "engine"), str(APP)):
@@ -62,18 +64,84 @@ class ExportAndAbcTests(unittest.TestCase):
                 self.assertEqual(resp_ogg.media_type, "audio/ogg")
                 self.assertTrue(resp_ogg.body.startswith(b"OggS"))
 
+                # M4A export -> Apple M4A (AAC-LC) with faststart (moov before mdat)
+                resp_m4a = web_app.media(sid, format="m4a", dl=1)
+                self.assertEqual(resp_m4a.media_type, "audio/mp4")
+                self.assertIn("Demo_00001.m4a", resp_m4a.headers["content-disposition"])
+                self.assertEqual(resp_m4a.body[4:12], b"ftypM4A ")
+                moov_pos = resp_m4a.body.find(b"moov")
+                mdat_pos = resp_m4a.body.find(b"mdat")
+                self.assertGreater(moov_pos, 0)
+                self.assertLess(moov_pos, mdat_pos, "M4A must place moov atom before mdat (+faststart)")
+                with av.open(io.BytesIO(resp_m4a.body)) as container:
+                    st = container.streams.audio[0]
+                    self.assertEqual(st.codec_context.name, "aac")
+                    self.assertEqual(st.codec_context.profile, "LC")
+                    self.assertEqual(st.channels, 2)
+                    self.assertEqual(st.rate, 48000)
+
                 # Invalid format -> 400
                 with self.assertRaises(HTTPException) as ctx:
                     web_app.media(sid, format="aiff", dl=1)
                 self.assertEqual(ctx.exception.status_code, 400)
 
-                # Legacy MP3-only song still exports WAV cleanly
+                # Legacy MP3-only song still exports WAV and M4A cleanly
                 os.remove(flac_path)
                 desc_legacy = library.describe(mp3_path)
                 self.assertFalse(desc_legacy["has_lossless"])
                 resp_legacy_wav = web_app.media(sid, format="wav", dl=1)
                 self.assertEqual(resp_legacy_wav.media_type, "audio/wav")
                 self.assertTrue(resp_legacy_wav.body.startswith(b"RIFF"))
+                resp_legacy_m4a = web_app.media(sid, format="m4a", dl=1)
+                self.assertEqual(resp_legacy_m4a.media_type, "audio/mp4")
+                self.assertEqual(resp_legacy_m4a.body[4:12], b"ftypM4A ")
+
+    def test_write_mp3_writes_id3v23_and_lame_info_headers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for channels in (2, 1):
+                t = torch.linspace(0, 0.5, 24000)
+                wave = (torch.stack([0.4 * torch.sin(2 * 3.14159 * 440 * t),
+                                     0.3 * torch.sin(2 * 3.14159 * 660 * t)])[None]
+                        if channels == 2 else (0.4 * torch.sin(2 * 3.14159 * 440 * t))[None, None])
+                mp3_path = os.path.join(folder, f"Track_{channels}ch_00001.mp3")
+                mp3_save.write_mp3({"waveform": wave, "sample_rate": 48000}, mp3_path)
+
+                raw = Path(mp3_path).read_bytes()
+                self.assertTrue(raw.startswith(b"ID3\x03\x00"), "Expected ID3v2.3 header")
+                self.assertIn(b"Info", raw[:2048], "Expected LAME CBR Info header frame")
+                self.assertIn(b"LAME", raw[:2048], "Expected LAME tag")
+                self.assertTrue(mp3_save.mp3_has_id3_header(mp3_path))
+
+                info = sf.info(mp3_path)
+                self.assertEqual(info.samplerate, 44100)
+                self.assertEqual(info.channels, channels)
+                self.assertAlmostEqual(info.duration, 0.5, delta=0.05)
+
+    def test_mp3_download_serves_new_direct_and_upgrades_legacy_raw_mp3(self):
+        audio = self._sine_audio(sec=0.4)
+        with tempfile.TemporaryDirectory() as folder:
+            new_mp3 = os.path.join(folder, "Modern_00001.mp3")
+            legacy_mp3 = os.path.join(folder, "Legacy_00001.mp3")
+            mp3_save.write_mp3(audio, new_mp3)
+            mp3_save._write_mp3_lameenc(audio, legacy_mp3)
+            self.assertFalse(mp3_save.mp3_has_id3_header(legacy_mp3))
+
+            with patch.object(library, "OUTPUT_DIR", folder):
+                # New MP3 with ID3v2.3 header is served directly via FileResponse
+                resp_new = web_app.media(library.song_id(new_mp3), format="mp3", dl=1)
+                self.assertIsInstance(resp_new, FileResponse)
+
+                # Legacy raw MP3 streams directly (dl=0) for byte-range seeking
+                sid_legacy = library.song_id(legacy_mp3)
+                resp_stream = web_app.media(sid_legacy, format="mp3", dl=0)
+                self.assertIsInstance(resp_stream, FileResponse)
+
+                # Legacy raw MP3 download (dl=1) is upgraded with ID3v2.3 + LAME Info headers
+                resp_dl = web_app.media(sid_legacy, format="mp3", dl=1)
+                self.assertEqual(resp_dl.media_type, "audio/mpeg")
+                self.assertIn("Legacy_00001.mp3", resp_dl.headers["content-disposition"])
+                self.assertTrue(resp_dl.body.startswith(b"ID3\x03\x00"))
+                self.assertIn(b"Info", resp_dl.body[:2048])
 
     def test_delete_song_removes_all_lossless_sidecars(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -1777,7 +1777,7 @@
 
   function updateDownloadLinks(song) {
     if (!song) return;
-    const rawFmt = ["mp3", "wav", "flac", "ogg"].includes(state.dlFormat) ? state.dlFormat : "";
+    const rawFmt = ["mp3", "m4a", "wav", "flac", "ogg"].includes(state.dlFormat) ? state.dlFormat : "";
     const fmt = rawFmt || "mp3";
     const sel = $("dlFormat");
     const hasLossless = Array.isArray(song.lossless_versions)
@@ -1796,6 +1796,7 @@
       const label = dl.querySelector("span");
       if (label) label.textContent = fmt.toUpperCase();
       dl.title = fmt === "mp3" ? "Download 320 kbps MP3"
+        : fmt === "m4a" ? "Download 256 kbps M4A (AAC · best for iPhone / Apple Messages)"
         : fmt === "ogg" ? "Download OGG Vorbis"
         : hasLossless ? `Download lossless 24-bit ${fmt.toUpperCase()}`
         : `Download ${fmt.toUpperCase()} (converted from older MP3)`;
@@ -3153,7 +3154,7 @@
     }
     try {
       const savedFmt = localStorage.getItem("yss.dlFormat");
-      if (["", "mp3", "wav", "flac", "ogg"].includes(savedFmt)) state.dlFormat = savedFmt;
+      if (["", "mp3", "m4a", "wav", "flac", "ogg"].includes(savedFmt)) state.dlFormat = savedFmt;
     } catch (_) { state.dlFormat = ""; }
     if ($("dlFormat")) {
       $("dlFormat").value = state.dlFormat;
