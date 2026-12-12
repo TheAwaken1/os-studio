@@ -1053,6 +1053,13 @@ class SongLyricsToLRC:
                 language = "en"
 
             device = "cuda" if torch.cuda.is_available() else "cpu"
+            if device == "cuda":
+                try:
+                    free_gb = torch.cuda.mem_get_info()[0] / (2 ** 30)
+                    if free_gb < 1.5:
+                        device = "cpu"
+                except Exception:
+                    pass
             windows = line_windows(lyrics, seconds, structure=structure)
             # Always keep the song's true written lyric order; never let score-span
             # heuristics reorder or drop lines before forced alignment.

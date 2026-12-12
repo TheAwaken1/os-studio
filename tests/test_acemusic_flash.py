@@ -113,6 +113,47 @@ class AceMusicFlashTests(unittest.TestCase):
         self.assertIn("Decoding audio", stages)
         self.assertEqual(stopped, [True])
 
+    def test_generate_sends_explicit_abc_false_when_cot_off_and_can_keep_warm(self):
+        buf = io.BytesIO()
+        sf.write(buf, np.zeros((12000, 2), dtype=np.float32), 48000, format="FLAC")
+        flac_bytes = buf.getvalue()
+        seen_payloads = []
+        stopped = []
+
+        def fake_http_json(url, body=None, timeout=30.0):
+            if url.endswith("/api/sessions") and body is not None:
+                seen_payloads.append(body)
+                return {"id": "fast1234567890", "status": "running", "options": {"seed": body["seed"]}}
+            if "/events" in url:
+                return {"status": "complete", "events": []}
+            raise AssertionError(f"unexpected url: {url}")
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return flac_bytes
+
+        with patch.object(acemusic_flash, "start_service", return_value="http://127.0.0.1:23771"), \
+             patch.object(acemusic_flash, "stop_service", side_effect=lambda: stopped.append(True)), \
+             patch.object(acemusic_flash, "_http_json", side_effect=fake_http_json), \
+             patch("urllib.request.urlopen", return_value=FakeResp()):
+            acemusic_flash.generate(
+                models_dir="unused",
+                style="English, rock, 130 BPM",
+                lyrics="[Verse]\nFast song",
+                seed=7,
+                cot="off",
+                release_after=False,
+            )
+
+        self.assertEqual(len(seen_payloads), 1)
+        self.assertIs(seen_payloads[0]["abc"], False)
+        self.assertIs(seen_payloads[0]["music"], True)
+        self.assertEqual(stopped, [])
+
 
 if __name__ == "__main__":
     unittest.main()

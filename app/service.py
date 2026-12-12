@@ -1485,6 +1485,8 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                 # The song model gets the whole card, like in the workflow.
                 _make_room(99.0, keep="yue2")
                 if kind in ("mlx", "acemusic"):
+                    if kind == "mlx":
+                        _drop_acemusic()
                     _drop_yue2()
                     _drop_native()
                     _drop_lyrics_model()
@@ -1497,7 +1499,11 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                 else:
                     _drop_acemusic()
                     _drop_native()
-                if _free_gb() < needs_gb:
+                acemusic_warm = False
+                if kind == "acemusic":
+                    import acemusic_flash
+                    acemusic_warm = acemusic_flash.is_service_running()
+                if not acemusic_warm and _free_gb() < needs_gb:
                     rep.note = (f"Other apps are using the graphics card ({_free_gb():.1f} GB free, "
                                 f"the song model wants {needs_gb:.0f}). This song will be slow — "
                                 "close ComfyUI, games or video tabs next time.")
@@ -1514,7 +1520,10 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                         rep.start("download")
                         library.download_acemusic_flash(check_cancel=_check)
                         _check()
-                    rep.start("load")
+                    if acemusic_warm:
+                        rep.skip("load")
+                    else:
+                        rep.start("load")
                 elif kind == "ace15":
                     if not spec["installed"]:
                         rep.start("download")
@@ -1639,9 +1648,9 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                         max_seconds=profile["max_minutes"] * 60.0,
                         instrumental=bool(instrumental),
                         on_stage=on_yue2_stage,
-                        on_load=lambda: rep.start("load") if rep.current != "load" else None,
+                        on_load=lambda: (rep.start("load") if (not acemusic_warm and rep.current != "load") else None),
                         check_cancel=_check,
-                        release_after=True,
+                        release_after=bool(voice),
                     )
                     print(f"[ACE-Flash] {info}", flush=True)
                 else:

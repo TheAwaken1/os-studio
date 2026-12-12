@@ -15,6 +15,7 @@ Lifecycle per song:
 """
 from __future__ import annotations
 
+import atexit
 import hashlib
 import io
 import json
@@ -292,6 +293,13 @@ def _service_alive(host: str) -> bool:
         return False
 
 
+def is_service_running() -> bool:
+    """True when our managed ACE Music v1 Flash service is already warm and ready."""
+    with _LOCK:
+        host = _ACTIVE_HOST
+    return bool(host and _service_alive(host))
+
+
 def stop_service() -> None:
     """Shut down our ACE Music v1 Flash service so 100% of GPU memory is released."""
     global _ACTIVE_HOST, _ACTIVE_BIN, _ACTIVE_PROC
@@ -409,12 +417,15 @@ def generate(
         payload: dict = {
             "caption": (style or "").strip(),
             "lyrics": "" if instrumental else (lyrics or "").strip(),
+            "abc": False,
+            "music": True,
             "seed": int(seed) % (2**31 - 1),
             "max_duration": max(30, min(600, int(round(max_seconds)))),
             "streaming": True,
         }
         if score and score.strip():
             payload["score"] = score.strip()
+            payload["abc"] = True
         elif cot in ("melody", "full"):
             payload["abc"] = True
 
@@ -496,3 +507,6 @@ def generate(
     finally:
         if release_after:
             stop_service()
+
+
+atexit.register(stop_service)
