@@ -566,7 +566,7 @@ def api_song(body: SongBody):
             picked = library.get_song_model(body.model)
         except ValueError:
             raise HTTPException(400, "Unknown song model.") from None
-        if not picked["installed"] and picked["id"] not in ("full", "ace15-xl", library.INT8_FILE):
+        if not picked["installed"] and picked["id"] not in ("full", "acemusic-flash", "ace15-xl", library.INT8_FILE):
             raise HTTPException(400, f"The song model '{picked['name']}' is not installed on this PC.")
 
     score, cover = "", None

@@ -148,4 +148,20 @@ for (const root of roots) {
     assert.equal(params.get('replay_ratio'), '0.00');
     assert.equal(params.get('freeze_regulator'), '0');
   });
+  test(`${root}: voice engine toggle markup and YingMusic-SVC hint / reclone forwarding`, async () => {
+    const html = fs.readFileSync(path.join(root, 'web/index.html'), 'utf8');
+    for (const id of ['voiceEngineRow', 'voiceEngineSeg', 'rcEngineRow', 'rcEngineSeg', 'rcStrengthWrap', 'rcStrengthHint']) {
+      assert.match(html, new RegExp(`id="${id}"`), `missing #${id}`);
+    }
+    assert.match(html, /data-vengine="seedvc"/);
+    assert.match(html, /data-vengine="yingmusic"/);
+    const h = harness(root);
+    h.state.voices = [{ name: 'Neysa', recording_type: 'singing', has_preview: true, steps: 300 }];
+    h.state.voice = 'Neysa';
+    h.state.voiceEngine = 'yingmusic';
+    h.renderVoices();
+    assert.equal(h.$('voiceEngineRow').hidden, false);
+    assert.match(h.$('voiceHint').textContent, /YingMusic-SVC/);
+    assert.match(h.$('voiceHint').textContent, /zero-shot/);
+  });
 }

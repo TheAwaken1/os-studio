@@ -29,7 +29,7 @@
   };
 
   const state = {
-    presets: [], styleLibrary: [], styleSets: {}, styleEngine: "yue2", voices: [], singers: [], singer: "", singerOwn: false, songs: [], writers: [], writer: "", defaultWriter: "",
+    presets: [], styleLibrary: [], styleSets: {}, styleEngine: "yue2", voices: [], voiceEngine: "seedvc", rcVoiceEngine: "seedvc", singers: [], singer: "", singerOwn: false, songs: [], writers: [], writer: "", defaultWriter: "",
     songModels: [], songModel: "auto", autoSongModel: "",
     sections: [], structure: [], lines: 4, secondsPerLine: 3.9, engine: "starting",
     job: null, handledJob: 0, logSeq: 0, startedJobs: new Set(), takes: 1, takeRun: null, autoplay: false, dlFormat: "", instrumental: false, cover: null, coverFile: null,   // jobs this page started (only it autoplays them)
@@ -540,6 +540,17 @@
     });
   }
 
+  function paintVoiceEngineSeg(segId, value) {
+    const seg = $(segId);
+    if (!seg || typeof seg.querySelectorAll !== "function") return;
+    const engine = value === "yingmusic" ? "yingmusic" : "seedvc";
+    seg.querySelectorAll("[data-vengine]").forEach((btn) => {
+      const on = btn.dataset.vengine === engine;
+      btn.classList.toggle("on", on);
+      btn.setAttribute("aria-checked", String(on));
+    });
+  }
+
   async function updateVoiceType(name, recordingType) {
     if (!name) return;
     try {
@@ -612,13 +623,22 @@
       if (selected.freeze_regulator === false) bits.push("regulator unfrozen");
       voiceTrainNote = ` · Trained: ${bits.join(", ")}.`;
     }
+    const isYing = state.voiceEngine === "yingmusic";
+    const engineNote = isYing
+      ? " · Engine: YingMusic-SVC (zero-shot 44.1 kHz, cleaner choruses, uses your saved clip directly)."
+      : voiceTrainNote;
     $("voiceHint").textContent = state.voice
-      ? `The song is made with the AI singer first, then re-sung in "${state.voice}". You get both versions. Reference recording: ${selected.recording_type || "talking"}.${voiceTrainNote}`
+      ? `The song is made with the AI singer first, then re-sung in "${state.voice}". You get both versions. Reference recording: ${selected.recording_type || "talking"}.${engineNote}`
       : (state.voices.length ? "" : "Add your own voice from a short recording of you talking, singing, or rapping.");
     const typeRow = $("voiceTypeRow");
     if (typeRow) {
       typeRow.hidden = !selected;
       if (selected) paintVoiceTypeSeg("voiceTypeSeg", selected.recording_type || "talking");
+    }
+    const engineRow = $("voiceEngineRow");
+    if (engineRow) {
+      engineRow.hidden = !selected;
+      if (selected) paintVoiceEngineSeg("voiceEngineSeg", state.voiceEngine || "seedvc");
     }
     $("voiceInvite").hidden = state.voices.length > 0;
     renderSingers();                               // its hint depends on the chosen voice; also repaints the guide
@@ -1054,14 +1074,18 @@
     const seedText = $("seed").value.trim();
     if (seedText && !/^\d{1,15}$/.test(seedText)) { toast("The seed has to be a whole number.", "error"); return; }
     // The whole run uses this snapshot, so editing the page between takes changes nothing.
-    state.takeRun = { total: state.takes, done: 0, body: {
+    const songBody = {
       lyrics, style, seed: seedText ? Number(seedText) : null, cot: $("cot").value,
       voice: state.voice || "", singer: singerValue(), idea: $("idea").value.trim(),
       title: $("title").value.trim() || (instrumental      // "late night rain" -> "Late Night Rain"
         ? brief($("idea").value, 60).replace(/…$/, "").replace(/(^|\s)(\S)/g, (m, sp, c) => sp + c.toUpperCase()) : ""),
       memory: $("memory").value || "auto", model: state.songModel || "auto", instrumental,
       cover_id: state.cover ? state.cover.id : "", cover_follow: state.cover ? state.cover.follow || "melody" : "melody",
-    } };
+    };
+    if (!instrumental && state.voice && state.voiceEngine === "yingmusic") {
+      songBody.voice_settings = { voice_engine: "yingmusic" };
+    }
+    state.takeRun = { total: state.takes, done: 0, body: songBody };
     if (await startTake()) {
       $("progress").scrollIntoView({ behavior: "smooth", block: "nearest" });
     } else state.takeRun = null;
@@ -2423,7 +2447,9 @@
       ? "Experimental: ACE-Step songs don't come out as good as YuE2 — vocals sound lower quality. " +
         "Use it to try things out; for your best songs, stay on Auto (YuE2). Melody planning doesn't apply, " +
         "and the song length comes from your lyrics." + (download ? " " + download : "")
-      : download;
+      : picked && picked.kind === "acemusic"
+        ? "ACE Music v1 Flash: fast 48 kHz local music model (Looped Transformer + 2B DiT) supporting ABC melody planning, covers, and native instrumentals. Runs in its own isolated environment on NVIDIA (8 GB+) and Apple Silicon (MLX)." + (download ? " " + download : "")
+        : download;
   }
 
   /* ------------------------------------------------------------ voice waveform cropper */
@@ -2913,6 +2939,7 @@
 
   /* ------------------------------------------------------------ re-clone dialog */
   const RC_DEFAULTS = {
+    voice_engine: "seedvc",
     keep_backing: true, backing_gain_db: -1.5, voice_strength: 0.8,
     diffusion_steps: 40, cfg_rate: 0.7, pitch_mode: "octave to my range",
     pitch_shift: 0, vocal_gain_db: 0.0, reverb: 0.18, polish: true,
@@ -2933,6 +2960,14 @@
     const backingOn = $("rcKeepBacking").checked;
     $("rcBackingWrap").classList.toggle("disabled", !backingOn);
     $("rcBackingGain").disabled = !backingOn;
+    const isYing = state.rcVoiceEngine === "yingmusic";
+    if ($("rcStrengthWrap")) $("rcStrengthWrap").classList.toggle("disabled", isYing);
+    $("rcStrength").disabled = isYing;
+    if ($("rcStrengthHint")) {
+      $("rcStrengthHint").textContent = isYing
+        ? "YingMusic-SVC is zero-shot — uses your saved voice clip directly (no trained checkpoint blend)."
+        : "0.75–0.85 keeps words crisp; raise to 1.0 for max likeness.";
+    }
     [
       ["rcVocalGain", -6, 6], ["rcReverb", 0, 0.6], ["rcBackingGain", -12, 3],
       ["rcStrength", 0, 1], ["rcSteps", 20, 60], ["rcCfg", 0, 1], ["rcPitchShift", -12, 12],
@@ -2943,6 +2978,8 @@
 
   function fillRecloneSettings(src) {
     const s = { ...RC_DEFAULTS, ...(state.voiceDefaults || {}), ...(src || {}) };
+    state.rcVoiceEngine = s.voice_engine === "yingmusic" ? "yingmusic" : "seedvc";
+    paintVoiceEngineSeg("rcEngineSeg", state.rcVoiceEngine);
     $("rcKeepBacking").checked = Boolean(s.keep_backing);
     $("rcPolish").checked = Boolean(s.polish);
     $("rcVocalGain").value = String(s.vocal_gain_db);
@@ -2980,7 +3017,10 @@
     });
     if (song.voice && state.voices.some((v) => v.name === song.voice)) pick.value = song.voice;
     syncRecloneVoiceType();
-    fillRecloneSettings(song.voice_settings);
+    const initial = song.voice_settings && song.voice_settings.voice_engine
+      ? song.voice_settings
+      : { ...(song.voice_settings || {}), voice_engine: state.voiceEngine || "seedvc" };
+    fillRecloneSettings(initial);
     $("recloneDlg").showModal();
   }
 
@@ -2993,6 +3033,7 @@
     if (!voice) return showErr("Pick a trained voice first.");
     if (busy()) return showErr("Wait for the current job to finish first.");
     const voice_settings = {
+      voice_engine: state.rcVoiceEngine || "seedvc",
       keep_backing: $("rcKeepBacking").checked,
       polish: $("rcPolish").checked,
       vocal_gain_db: Number($("rcVocalGain").value),
@@ -3261,6 +3302,24 @@
     });
     document.querySelectorAll("#rcTypeSeg [data-vtype]").forEach((b) => {
       b.onclick = () => { const v = $("rcVoice").value; if (v) updateVoiceType(v, b.dataset.vtype); };
+    });
+    try {
+      const savedEngine = localStorage.getItem("yss.voiceEngine");
+      if (savedEngine === "yingmusic" || savedEngine === "seedvc") state.voiceEngine = savedEngine;
+    } catch (_) { state.voiceEngine = "seedvc"; }
+    document.querySelectorAll("#voiceEngineSeg [data-vengine]").forEach((b) => {
+      b.onclick = () => {
+        state.voiceEngine = b.dataset.vengine === "yingmusic" ? "yingmusic" : "seedvc";
+        try { localStorage.setItem("yss.voiceEngine", state.voiceEngine); } catch (_) {}
+        renderVoices();
+      };
+    });
+    document.querySelectorAll("#rcEngineSeg [data-vengine]").forEach((b) => {
+      b.onclick = () => {
+        state.rcVoiceEngine = b.dataset.vengine === "yingmusic" ? "yingmusic" : "seedvc";
+        paintVoiceEngineSeg("rcEngineSeg", state.rcVoiceEngine);
+        updateRecloneReadouts();
+      };
     });
     $("rcVoice").addEventListener("change", syncRecloneVoiceType);
     $("voiceRecordingType").addEventListener("change", updateRecordingGuidance);

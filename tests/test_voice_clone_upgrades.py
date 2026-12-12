@@ -468,5 +468,72 @@ class RecloneApiAndServiceTests(unittest.TestCase):
             self.assertFalse(os.path.exists(local))
 
 
+class YingMusicEngineTests(unittest.TestCase):
+    def test_voice_engine_validation_and_passthrough(self):
+        defaults = library.clean_voice_settings(None)
+        self.assertEqual(defaults["voice_engine"], "seedvc")
+
+        ym = library.clean_voice_settings({"voice_engine": "YingMusic"})
+        self.assertEqual(ym["voice_engine"], "yingmusic")
+
+        with self.assertRaises(ValueError):
+            library.clean_voice_settings({"voice_engine": "unknown_engine"})
+
+        with patch.object(library, "voice_clip_mode", return_value="singing"):
+            cfg = service.voice_clone_settings("Neysa", {"voice_engine": "yingmusic", "diffusion_steps": 50})
+        self.assertEqual(cfg["voice_engine"], "yingmusic")
+        self.assertEqual(cfg["diffusion_steps"], 50)
+        self.assertEqual(cfg["my_clip_is"], "singing")
+
+    def test_yingmusic_package_imports_without_clobbering_seedvc_modules(self):
+        had_modules = "modules" in sys.modules
+        orig_modules = sys.modules.get("modules")
+        from song_voice.yingmusic.commons import build_model, load_checkpoint, recursive_munch
+        self.assertTrue(callable(build_model))
+        self.assertTrue(callable(load_checkpoint))
+        self.assertTrue(callable(recursive_munch))
+        self.assertEqual("modules" in sys.modules, had_modules)
+        self.assertIs(sys.modules.get("modules"), orig_modules)
+
+    def test_song_voice_clone_routes_to_yingmusic_without_set_voice(self):
+        from song_voice import song_voice_node as sv
+
+        called = {}
+        class FakeYing:
+            sr = 44100
+            def style_of(self, wave):
+                return torch.zeros(1, 192)
+            def convert(self, src, prompt, steps, cfg_rate, pitch_mode, pitch_shift, fp16,
+                        pbar=None, style=None, ref_pitch_offset=0.0):
+                called["engine"] = "yingmusic"
+                called["steps"] = steps
+                called["ref_pitch_offset"] = ref_pitch_offset
+                return src.clone(), 0.0
+            def to(self, device):
+                called["parked"] = str(device)
+                return self
+
+        sr = 44100
+        t = torch.linspace(0, 3.0, sr * 3)
+        wave = (0.3 * torch.sin(2 * 3.14159 * 220 * t))[None, None].repeat(1, 2, 1)
+        audio = {"waveform": wave, "sample_rate": sr}
+
+        with patch.object(sv, "_yingmusic_svc", return_value=FakeYing()), \
+             patch.object(sv, "_seed_vc", side_effect=AssertionError("should not call _seed_vc directly")), \
+             patch.object(sv, "_free_vram_for"):
+            (out_audio, semis) = sv.SongVoiceClone().clone(
+                vocals=audio, my_clip_is="singing", diffusion_steps=45, cfg_rate=0.7,
+                pitch_mode="octave to my range", pitch_shift=0, reference_seconds=15.0,
+                follow_original=True, fp16=True, keep_loaded=False,
+                trained_voice=None, my_voice=audio, voice_strength=0.8, voice_engine="yingmusic",
+            )
+        self.assertEqual(called["engine"], "yingmusic")
+        self.assertEqual(called["steps"], 45)
+        self.assertEqual(called["ref_pitch_offset"], 0.0)
+        self.assertEqual(called["parked"], "cpu")
+        self.assertEqual(semis, 0.0)
+        self.assertEqual(out_audio["waveform"].shape, audio["waveform"].shape)
+
+
 if __name__ == "__main__":
     unittest.main()

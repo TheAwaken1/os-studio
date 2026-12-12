@@ -55,6 +55,11 @@ DEFAULT_TRAIN_STEPS = 300
 TALKING_PITCH_OFFSET = 5.0
 
 PITCH_MODES = ["keep song key", "octave to my range", "exact to my range"]
+VOICE_ENGINES = ("seedvc", "yingmusic")
+YINGMUSIC_REPO = "GiantAILab/YingMusic-SVC"
+YINGMUSIC_CKPT = "YingMusic-SVC-full.pt"
+YINGMUSIC_FOLDER = "YingMusic-SVC"
+YINGMUSIC_CONFIG = os.path.join(NODE_DIR, "yingmusic", "YingMusic-SVC.yml")
 
 _cache = {}
 
@@ -603,6 +608,154 @@ class SeedVC:
         return torch.cat(pieces), semitones
 
 
+# ---------------------------------------------------------------- YingMusic-SVC
+
+class YingMusicSVC:
+    """YingMusic-SVC zero-shot singing voice conversion (44.1 kHz, F0-aware DiT + BigVGAN).
+
+    Reuses Seed-VC's already-loaded Whisper-small, RMVPE, CAMPPlus, BigVGAN, and mel extractor
+    so switching engines avoids duplicating auxiliary weights in memory or on disk.
+    """
+
+    def __init__(self, device, shared=None):
+        import yaml
+        from .yingmusic.commons import build_model, load_checkpoint, recursive_munch
+
+        self.shared = shared if shared is not None else _seed_vc()
+        self.device = device
+        dit_path = _hf_file(YINGMUSIC_REPO, YINGMUSIC_CKPT, YINGMUSIC_FOLDER)
+
+        with open(YINGMUSIC_CONFIG, "r", encoding="utf-8") as fh:
+            config = yaml.safe_load(fh)
+        params = recursive_munch(config["model_params"])
+        params.dit_type = "DiT"
+        spect = config["preprocess_params"]["spect_params"]
+        self.sr = int(config["preprocess_params"]["sr"])
+        self.hop = int(spect["hop_length"])
+        self.use_style_residual = bool(config["model_params"]["length_regulator"].get("use_style_residual", False))
+
+        # Keep Seed-VC's own DiT parked on CPU while YingMusic-SVC owns the GPU
+        for key in self.shared.model:
+            self.shared.model[key].to(torch.device("cpu"))
+
+        with _trusted_torch_load():
+            model = build_model(params, stage="DiT")
+            model, _, _, _ = load_checkpoint(
+                model, None, dit_path,
+                load_only_params=True, ignore_modules=[], is_distributed=False,
+            )
+            for key in model:
+                model[key].eval().to(device)
+            model.cfm.estimator.setup_caches(max_batch_size=1, max_seq_length=8192)
+            self.model = model
+
+        self._move_shared_encoders(device)
+
+    def _move_shared_encoders(self, device):
+        for module in (
+            self.shared.campplus,
+            self.shared.vocoder,
+            self.shared.whisper,
+            self.shared.rmvpe.model,
+            self.shared.rmvpe.mel_extractor,
+        ):
+            module.to(device)
+        self.shared.rmvpe.device = device
+        self.shared.device = device
+
+    def to(self, device):
+        for key in self.model:
+            self.model[key].to(device)
+        if device.type != "cpu":
+            for key in self.shared.model:
+                self.shared.model[key].to(torch.device("cpu"))
+            self._move_shared_encoders(device)
+        self.device = device
+        return self
+
+    def style_of(self, wave):
+        return self.shared.style_of(wave)
+
+    @torch.no_grad()
+    def convert(self, source, reference, steps, cfg_rate, pitch_mode, pitch_shift, fp16, pbar=None,
+                style=None, ref_pitch_offset=0.0):
+        """source / reference: 1-D float tensors at self.sr. Returns (1-D tensor at self.sr, semitones applied)."""
+        device = self.device
+        shared = self.shared
+        source = source[None].to(device)
+        reference = reference[None].to(device)
+
+        src_16k = torchaudio.functional.resample(source, self.sr, 16000)
+        ref_16k = torchaudio.functional.resample(reference, self.sr, 16000)
+        s_alt = shared._semantic_long(src_16k)
+        s_ori = shared._semantic(ref_16k)
+
+        mel = shared.to_mel(source.float())
+        mel2 = shared.to_mel(reference.float())
+        target_len = torch.LongTensor([mel.size(2)]).to(device)
+        prompt_len = torch.LongTensor([mel2.size(2)]).to(device)
+
+        if style is None:
+            style = shared.style_of(reference[0])
+
+        f0_ref = torch.from_numpy(shared.rmvpe.infer_from_audio(ref_16k[0], thred=0.03)).float().to(device)[None]
+        f0_src = torch.from_numpy(shared.rmvpe.infer_from_audio(src_16k[0], thred=0.03)).float().to(device)[None]
+        voiced_ref, voiced_src = f0_ref[f0_ref > 1], f0_src[f0_src > 1]
+        semitones = _resolve_pitch_shift(voiced_ref, voiced_src, pitch_mode, pitch_shift, ref_pitch_offset)
+        ref_hz = float(torch.median(voiced_ref).item()) if voiced_ref.numel() else 0.0
+        src_hz = float(torch.median(voiced_src).item()) if voiced_src.numel() else 0.0
+        print(f"[SongVoice/YingMusic] pitch analysis: ref={ref_hz:.0f}Hz, src={src_hz:.0f}Hz, "
+              f"mode='{pitch_mode}', offset={ref_pitch_offset:+.1f}st -> shift {semitones:+.1f}st", flush=True)
+        f0_alt = f0_src.clone()
+        f0_alt[f0_src > 1] = f0_src[f0_src > 1] * (2.0 ** (semitones / 12.0))
+
+        cond, _, _, _, _, style_cond = self.model.length_regulator(
+            s_alt, ylens=target_len, n_quantizers=3, f0=f0_alt, style=style, return_style_residual=True
+        )
+        prompt, _, _, _, _, style_prompt = self.model.length_regulator(
+            s_ori, ylens=prompt_len, n_quantizers=3, f0=f0_ref, style=style, return_style_residual=True
+        )
+
+        overlap_frames = 16
+        overlap_wave = overlap_frames * self.hop
+        window = self.sr // self.hop * 30 - mel2.size(2)
+        total = cond.size(1)
+        fade_out = torch.cos(torch.linspace(0, math.pi / 2, overlap_wave)) ** 2
+        fade_in = torch.cos(torch.linspace(math.pi / 2, 0, overlap_wave)) ** 2
+        pieces, previous, done = [], None, 0
+        while done < total:
+            mm.throw_exception_if_processing_interrupted()
+            chunk = cond[:, done:done + window]
+            last = done + window >= total
+            joined = torch.cat([prompt, chunk], dim=1)
+            if self.use_style_residual:
+                joined_style = torch.cat([style_prompt, style_cond[:, done:done + window]], dim=1)
+            else:
+                joined_style = None
+            use_amp = device.type == "cuda" and bool(fp16)
+            with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                out = self.model.cfm.inference(
+                    joined, torch.LongTensor([joined.size(1)]).to(device),
+                    mel2, style, None, steps, inference_cfg_rate=cfg_rate, style_r=joined_style,
+                )
+                out = out[:, :, mel2.size(-1):]
+            wave = shared.vocoder(out.float()).squeeze().float().cpu()
+            if previous is not None:
+                head = wave[:overlap_wave]
+                wave[:head.numel()] = head * fade_in[:head.numel()] + previous[:head.numel()] * fade_out[:head.numel()]
+            if last:
+                pieces.append(wave)
+            else:
+                pieces.append(wave[:-overlap_wave])
+                previous = wave[-overlap_wave:]
+            done += out.size(2) - overlap_frames
+            if pbar is not None:
+                pbar.update_absolute(min(done, total), total)
+            if last:
+                break
+        return torch.cat(pieces), semitones
+
+
 def _free_vram_for(need_gb):
     """Make room on the GPU. ComfyUI-managed models go first; then song generators
     that keep their own cache outside ComfyUI (ComfyUI-YuE2's legacy pipeline)
@@ -632,10 +785,23 @@ def _free_vram_for(need_gb):
 
 def _seed_vc():
     device = mm.get_torch_device()
+    ym = _cache.get("yingmusic_svc")
+    if ym is not None:
+        ym.to(torch.device("cpu"))
     model = _cache.get("seed_vc")
     if model is None:
         model = _cache["seed_vc"] = SeedVC(device)
-    elif model.device != device:
+    else:
+        model.to(device)
+    return model
+
+
+def _yingmusic_svc():
+    device = mm.get_torch_device()
+    model = _cache.get("yingmusic_svc")
+    if model is None:
+        model = _cache["yingmusic_svc"] = YingMusicSVC(device, shared=_seed_vc())
+    else:
         model.to(device)
     return model
 
@@ -1034,11 +1200,12 @@ class SongVoiceClone:
 
     def clone(self, vocals, my_clip_is, diffusion_steps, cfg_rate, pitch_mode, pitch_shift,
               reference_seconds, follow_original, fp16, keep_loaded, trained_voice=None, my_voice=None,
-              voice_strength=1.0):
+              voice_strength=1.0, voice_engine="seedvc"):
         from . import voice_trainer
         src, src_sr = _audio_in(vocals)
         _free_vram_for(4.0)
-        model = _seed_vc()
+        engine = "yingmusic" if str(voice_engine or "").strip().lower() == "yingmusic" else "seedvc"
+        model = _yingmusic_svc() if engine == "yingmusic" else _seed_vc()
         sr = model.sr
         if my_voice is not None:
             ref, ref_sr = _audio_in(my_voice)
@@ -1058,7 +1225,8 @@ class SongVoiceClone:
             raise ValueError("[SongVoice] less than 2 s of voice in the clip; give it 10-25 s.")
         prompt = voiced[:int(sr * reference_seconds)]
 
-        model.set_voice(trained_voice["ckpt"] if trained_voice is not None else None, voice_strength)
+        if engine == "seedvc":
+            model.set_voice(trained_voice["ckpt"] if trained_voice is not None else None, voice_strength)
         with torch.no_grad():
             style = model.style_of(voiced[:sr * 120])
         src_mono = _resample(src.mean(0, keepdim=True), src_sr, sr)[0]
@@ -1073,8 +1241,10 @@ class SongVoiceClone:
                                        ref_pitch_offset=TALKING_PITCH_OFFSET if my_clip_is == "talking" else 0.0)
         if not keep_loaded:
             model.to(torch.device("cpu"))
+            if engine == "yingmusic" and _cache.get("seed_vc") is not None:
+                _cache["seed_vc"].to(torch.device("cpu"))
             mm.soft_empty_cache()
-        print(f"[SongVoice] converted {out.numel() / sr:.1f}s of vocals, pitch {semitones:+.1f} semitones")
+        print(f"[SongVoice] converted {out.numel() / sr:.1f}s of vocals ({engine}), pitch {semitones:+.1f} semitones")
 
         out = _fit(_resample(out[None], sr, src_sr), src.shape[-1])
         if follow_original:

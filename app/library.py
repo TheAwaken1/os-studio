@@ -596,8 +596,10 @@ def safe_voice_name(name: str) -> str:
 
 
 VOICE_RECORDING_TYPES = ("talking", "singing", "rapping")
+VOICE_ENGINES = ("seedvc", "yingmusic")
 VOICE_PITCH_MODES = ("keep song key", "octave to my range", "exact to my range")
 VOICE_SETTINGS_DEFAULTS = {
+    "voice_engine": "seedvc",
     "keep_backing": True,
     "backing_gain_db": -1.5,
     "voice_strength": 0.8,
@@ -618,6 +620,11 @@ def clean_voice_settings(raw: dict | None) -> dict:
         return out
     if not isinstance(raw, dict):
         raise ValueError("Voice settings must be an object.")
+    if "voice_engine" in raw and raw["voice_engine"] is not None:
+        ve = str(raw["voice_engine"]).strip().lower()
+        if ve not in VOICE_ENGINES:
+            raise ValueError("Unknown voice engine.")
+        out["voice_engine"] = ve
     if "keep_backing" in raw:
         out["keep_backing"] = bool(raw["keep_backing"])
     if "polish" in raw:
@@ -934,6 +941,52 @@ def download_int8_song_model() -> None:
     hf_hub_download(INT8_REPO, f"checkpoints/{INT8_FILE}", local_dir=MODELS_DIR)
 
 
+# ---- ACE Music v1 Flash (local looped-transformer + 2B DiT, via standalone `acemusic` service).
+# Runs in its own isolated uv-managed environment so Python 3.13 / vLLM (NVIDIA) or MLX (Mac)
+# never conflicts with OS Studio's venv. Never picked by "Auto".
+ACEMUSIC_FLASH_MODEL = {
+    "id": "acemusic-flash",
+    "kind": "acemusic",
+    "name": "ACE Music v1 Flash",
+    "note": "fast 48 kHz · ABC scores & covers",
+    "file": "",
+    "vram_gb": 8.0,
+    "needs_gb": 8.0,
+    "download_gb": 13.0,
+}
+
+
+def acemusic_flash_installed() -> bool:
+    """True when the `acemusic` executable and Flash model folders (lm + dit + decoder) exist."""
+    import shutil
+    root = os.path.join(MODELS_DIR, "acemusic_flash")
+    exe = "acemusic.exe" if os.name == "nt" else "acemusic"
+    has_bin = (
+        os.path.isfile(os.path.join(root, "bin", exe))
+        or os.path.isfile(os.path.join(os.path.expanduser("~"), ".local", "bin", exe))
+        or bool(shutil.which("acemusic"))
+    )
+    if not has_bin:
+        return False
+    mdir = os.path.join(root, "models")
+    def _nonempty(p: str) -> bool:
+        try:
+            if not os.path.isdir(p):
+                return False
+            with os.scandir(p) as it:
+                return any(it)
+        except OSError:
+            return False
+    has_lm = any(_nonempty(os.path.join(mdir, name)) for name in ("lm", "lm-int8", "lm-int4"))
+    return has_lm and _nonempty(os.path.join(mdir, "dit")) and _nonempty(os.path.join(mdir, "decoder"))
+
+
+def download_acemusic_flash(check_cancel=None) -> str:
+    """Install the standalone `acemusic` runtime and ACE Music v1 Flash weights (~13 GB, once)."""
+    import acemusic_flash
+    return acemusic_flash.ensure_installed(MODELS_DIR, check_cancel=check_cancel)
+
+
 # ---- ACE-Step 1.5 (test). A different engine run through the vendored ComfyUI
 # core, the same way ComfyUI's own "audio_ace_step1_5" workflow does it:
 # UNETLoader + DualCLIPLoader(ace) + VAELoader. Never picked by "Auto".
@@ -1044,6 +1097,7 @@ def song_models() -> list[dict]:
             "note": "small, for 8 GB cards" if small else "single file",
             "vram_gb": 6.5 if small else 10.6, "needs_gb": 6.5 if small else 11.5,
         })
+    models.append(dict(ACEMUSIC_FLASH_MODEL, installed=acemusic_flash_installed()))
     models.append(dict(ACE15_MODEL, installed=ace15_installed()))   # last: experimental, YuE2 sounds better
     return models
 

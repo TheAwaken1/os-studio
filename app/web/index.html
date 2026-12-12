@@ -18,7 +18,7 @@
     </div>
     <div>
       <h1 title="OS means Open Source">OS Studio</h1>
-      <p>Create. Sing. Listen. · Open-source music models</p>
+      <p>Create. Sing. Listen. · Open-source music models · <a class="brand-link" href="https://huggingface.co/m-a-p/YuE2-3B" target="_blank" rel="noopener">YuE2</a> · <a class="brand-link" href="https://acemusic.ai" target="_blank" rel="noopener">ACE Music</a></p>
     </div>
   </div>
   <nav class="mode-switch" aria-label="Studio mode">
@@ -302,6 +302,13 @@
             <button type="button" role="radio" data-vtype="talking">Talking</button>
             <button type="button" role="radio" data-vtype="singing">Singing</button>
             <button type="button" role="radio" data-vtype="rapping">Rapping</button>
+          </div>
+        </div>
+        <div class="voice-type-row" id="voiceEngineRow" hidden>
+          <span class="voice-type-label" id="voiceEngineLabel">Voice engine</span>
+          <div class="seg" id="voiceEngineSeg" role="radiogroup" aria-labelledby="voiceEngineLabel">
+            <button type="button" role="radio" data-vengine="seedvc">Seed-VC</button>
+            <button type="button" role="radio" data-vengine="yingmusic">YingMusic-SVC</button>
           </div>
         </div>
         <div class="voice-preview" id="voicePreview" hidden>
@@ -752,6 +759,13 @@
         <button type="button" role="radio" data-vtype="rapping">Rapping</button>
       </div>
     </div>
+    <div class="voice-type-row" id="rcEngineRow">
+      <span class="voice-type-label" id="rcEngineLabel">Voice engine</span>
+      <div class="seg" id="rcEngineSeg" role="radiogroup" aria-labelledby="rcEngineLabel">
+        <button type="button" role="radio" data-vengine="seedvc">Seed-VC</button>
+        <button type="button" role="radio" data-vengine="yingmusic">YingMusic-SVC</button>
+      </div>
+    </div>
     <label class="rc-check">
       <input type="checkbox" id="rcKeepBacking" checked>
       <span>Keep chorus harmonies &amp; backing vocals (lead-only clone)</span>
@@ -775,9 +789,9 @@
     <details class="adv" id="rcAdv">
       <summary>Advanced voice tuning</summary>
       <div class="rc-grid">
-        <label>Voice likeness <span class="rc-val" id="rcStrengthVal">0.80</span>
+        <label id="rcStrengthWrap">Voice likeness <span class="rc-val" id="rcStrengthVal">0.80</span>
           <input type="range" id="rcStrength" min="0" max="1" step="0.05" value="0.8">
-          <span class="hint small">0.75–0.85 keeps words crisp; raise to 1.0 for max likeness.</span>
+          <span class="hint small" id="rcStrengthHint">0.75–0.85 keeps words crisp; raise to 1.0 for max likeness.</span>
         </label>
         <label>Quality steps <span class="rc-val" id="rcStepsVal">40</span>
           <input type="range" id="rcSteps" min="20" max="60" step="5" value="40">

@@ -64,7 +64,7 @@ YUE2_SAMPLE = dict(cfg_scale=-1, ode_steps=32, abc_max_tokens=4096,
 VOICE_CLONE = dict(my_clip_is="talking", diffusion_steps=40, cfg_rate=0.7,
                    pitch_mode="octave to my range", pitch_shift=0,
                    reference_seconds=15, follow_original=True, fp16=True,
-                   keep_loaded=False, voice_strength=0.8)
+                   keep_loaded=False, voice_strength=0.8, voice_engine="seedvc")
 VOICE_TRAIN_STEPS = 300
 
 
@@ -73,7 +73,7 @@ def voice_clone_settings(voice: str, overrides: dict | None = None) -> dict:
     out = dict(VOICE_CLONE, my_clip_is=library.voice_clip_mode(voice))
     if overrides:
         clean = library.clean_voice_settings(overrides)
-        for key in ("voice_strength", "diffusion_steps", "cfg_rate", "pitch_mode", "pitch_shift"):
+        for key in ("voice_engine", "voice_strength", "diffusion_steps", "cfg_rate", "pitch_mode", "pitch_shift"):
             out[key] = clean[key]
     return out
 
@@ -253,11 +253,20 @@ def _progress_hook(value, total, preview_image=None, node_id=None):
 bootstrap.set_progress_hook(_progress_hook)
 
 
+def _drop_acemusic():
+    try:
+        import acemusic_flash
+        acemusic_flash.stop_service()
+    except Exception:
+        pass
+
+
 # ------------------------------------------------------------------ cancel
 def cancel():
     import comfy.model_management as mm
     _cancel.set()
     _kill_mlx_proc()
+    _drop_acemusic()
     mm.interrupt_current_processing(True)
 
 
@@ -284,7 +293,7 @@ def _release_after_cancel(exc: BaseException) -> None:
         seen.add(id(exc))
         traceback.clear_frames(exc.__traceback__)
         exc = exc.__context__
-    for release in (_kill_mlx_proc, _drop_lyrics_model, _drop_yue2, _drop_native, _park_voice_models,
+    for release in (_kill_mlx_proc, _drop_acemusic, _drop_lyrics_model, _drop_yue2, _drop_native, _park_voice_models,
                     mm.unload_all_models, mm.cleanup_models, mm.soft_empty_cache):
         try:
             release()
@@ -306,7 +315,7 @@ def _release_after_oom(exc: BaseException) -> None:
         seen.add(id(cur))
         traceback.clear_frames(cur.__traceback__)
         cur = cur.__context__
-    for release in (_kill_mlx_proc, _drop_lyrics_model, _drop_sheetsage, _drop_yue2, _drop_native, _park_voice_models,
+    for release in (_kill_mlx_proc, _drop_acemusic, _drop_lyrics_model, _drop_sheetsage, _drop_yue2, _drop_native, _park_voice_models,
                     mm.unload_all_models, mm.cleanup_models, mm.soft_empty_cache):
         try:
             release()
@@ -362,7 +371,7 @@ def _park_voice_models():
         from song_voice import song_voice_node as sv
     except Exception:
         return
-    for key in ("seed_vc", "hdemucs", "roformer_vocals", "roformer_karaoke"):
+    for key in ("seed_vc", "yingmusic_svc", "hdemucs", "roformer_vocals", "roformer_karaoke"):
         entry = sv._cache.get(key)
         model = entry[0] if isinstance(entry, tuple) else entry
         if model is not None:
@@ -387,6 +396,7 @@ def _make_room(need_gb: float, keep: str):
         evictions.append(_park_voice_models)
     evictions.append(lambda: (mm.unload_all_models(), mm.soft_empty_cache()))
     if keep != "yue2":
+        evictions.append(_drop_acemusic)
         evictions.append(_drop_yue2)
         evictions.append(_drop_native)
     for evict in evictions:
@@ -1183,24 +1193,26 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
         size = spec.get("download_gb") or 4
         plan += [("download", f"Downloading the song model ({size:g} GB, once)", 120, 180)]
     plan += [("load", "Loading the song model", 40, 45)]
-    if kind in ("yue2", "native", "mlx"):
+    if kind in ("yue2", "native", "mlx", "acemusic"):
         plan += [("compose", "Composing the song", 25),
                  ("synth", "Synthesizing the sound", 30),
                  ("decode", "Rendering the audio", 10)]
     else:
         plan += [("compose", "Composing the song", 45),
                  ("decode", "Rendering the audio", 10)]
-    if instrumental:
+    if instrumental and kind != "acemusic":
         # YuE2 invents words and sings them even with blank lyrics (checked with Whisper),
         # so the vocals are taken out afterwards; the music-only track transcribes as silence.
+        # ACE Music v1 Flash generates a native instrumental directly when lyrics are empty.
         plan += [("split", "Taking out the vocals", 12, 16)]
-    elif not voice:
+    elif not instrumental and not voice:
         plan += [("align", "Timing the lyrics", 6, 8)]
     if voice:
         plan += [("split", "Separating the vocals", 12, 16)]
         if vsettings["keep_backing"]:
             plan += [("lead", "Isolating lead vocals from harmonies", 10, 14)]
-        plan += [("clone", f"Singing it in {voice}", 60, 65),
+        clone_label = f"Singing it in {voice} (YingMusic-SVC)" if vsettings.get("voice_engine") == "yingmusic" else f"Singing it in {voice}"
+        plan += [("clone", clone_label, 60, 65),
                  ("mix", "Polishing & mixing", 2),
                  ("align", "Timing the lyrics", 6, 8)]
     plan += [("save", "Saving", 2, 3)]
@@ -1228,7 +1240,7 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
 
                 # The song model gets the whole card, like in the workflow.
                 _make_room(99.0, keep="yue2")
-                if kind == "mlx":
+                if kind in ("mlx", "acemusic"):
                     _drop_yue2()
                     _drop_native()
                     _drop_lyrics_model()
@@ -1236,8 +1248,10 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                     _park_voice_models()
                     _flush()
                 elif kind != "yue2":
+                    _drop_acemusic()
                     _drop_yue2()                         # only one song model in memory
                 else:
+                    _drop_acemusic()
                     _drop_native()
                 if _free_gb() < needs_gb:
                     rep.note = (f"Other apps are using the graphics card ({_free_gb():.1f} GB free, "
@@ -1249,6 +1263,12 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                     if not spec["installed"]:
                         rep.start("download")
                         library.download_mlx_song_model(spec["variant"])
+                        _check()
+                    rep.start("load")
+                elif kind == "acemusic":
+                    if not spec["installed"]:
+                        rep.start("download")
+                        library.download_acemusic_flash(check_cancel=_check)
                         _check()
                     rep.start("load")
                 elif kind == "ace15":
@@ -1363,6 +1383,23 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                         on_stage=on_yue2_stage,
                         on_load=lambda: rep.start("load") if rep.current != "load" else None)
                     print(f"[YuE2-MLX] {info}", flush=True)
+                elif kind == "acemusic":
+                    import acemusic_flash
+                    (audio, abc_score, info) = acemusic_flash.generate(
+                        models_dir=library.MODELS_DIR,
+                        style=sung_style,
+                        lyrics=clean_lyrics,
+                        seed=seed,
+                        cot=cot,
+                        score=score,
+                        max_seconds=profile["max_minutes"] * 60.0,
+                        instrumental=bool(instrumental),
+                        on_stage=on_yue2_stage,
+                        on_load=lambda: rep.start("load") if rep.current != "load" else None,
+                        check_cancel=_check,
+                        release_after=True,
+                    )
+                    print(f"[ACE-Flash] {info}", flush=True)
                 else:
                     rep.start("compose", bar=None if kind == "yue2" else step_bar)
                     if kind == "ace15":
@@ -1390,7 +1427,7 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                 lrc = None
                 original, final = audio, audio
                 parts = None                             # (vocals, music) when they get split apart
-                if instrumental:
+                if instrumental and kind != "acemusic":
                     from song_voice.song_voice_node import SongVoiceSplit
                     rep.start("split")
                     _make_room(3.0, keep="voice")
@@ -1797,7 +1834,8 @@ def reclone_song(sid: str, voice: str, voice_settings: dict | None = None) -> di
             ("split", "Separating vocals (BS-RoFormer)", 15, 16)]
     if vsettings["keep_backing"]:
         plan += [("lead", "Isolating lead vocals from harmonies", 12, 14)]
-    plan += [("clone", f"Singing it in {voice}", 60, 65),
+    clone_label = f"Singing it in {voice} (YingMusic-SVC)" if vsettings.get("voice_engine") == "yingmusic" else f"Singing it in {voice}"
+    plan += [("clone", clone_label, 60, 65),
              ("mix", "Polishing & mixing", 2),
              ("save", "Saving", 2, 3)]
 
