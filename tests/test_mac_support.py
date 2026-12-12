@@ -266,6 +266,79 @@ class MacSupportTests(unittest.TestCase):
         got = torch.view_as_complex(got_ri)
         self.assertTrue(torch.equal(ref, got))
 
+    def test_mac_lyrics_worker_syntax_and_crash_detection(self):
+        import mac_lyrics_worker
+
+        src = (APP / "engine" / "mac_lyrics_worker.py").read_text(encoding="utf-8")
+        ast.parse(src)
+
+        short, clipped = mac_lyrics_worker.clip_user_prompt("midnight drive")
+        self.assertEqual(short, "midnight drive")
+        self.assertFalse(clipped)
+
+        long_txt, clipped2 = mac_lyrics_worker.clip_user_prompt("a" * 9000, max_chars=200)
+        self.assertTrue(clipped2)
+        self.assertLessEqual(len(long_txt), 200)
+        self.assertTrue(long_txt.endswith("[...truncated]"))
+
+        self.assertTrue(service._is_mps_worker_crash(-6, []))
+        self.assertTrue(service._is_mps_worker_crash(134, []))
+        self.assertTrue(service._is_mps_worker_crash(1, [
+            "MPSNDArray.mm:788: failed assertion `[MPSTemporaryNDArray initWithDevice:descriptor:] Error: total bytes of NDArray > 2**32'"
+        ]))
+        self.assertFalse(service._is_mps_worker_crash(1, ["ValueError: bad prompt"]))
+
+    def test_mac_lyrics_worker_recovers_from_mps_abort_and_sticks_to_cpu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "devices.txt"
+            fake_worker = Path(tmp) / "fake_lyrics_worker.py"
+            fake_worker.write_text(
+                "import json, sys\n"
+                "req = json.loads(open(sys.argv[1], encoding='utf-8').read())\n"
+                f"open({str(log_file)!r}, 'a', encoding='utf-8').write(req['device'] + '\\n')\n"
+                "if req['device'] == 'mps':\n"
+                "    print('OS_STUDIO_LYRICS:' + json.dumps({'event': 'start', 'device': 'mps'}), flush=True)\n"
+                "    print('OS_STUDIO_LYRICS:' + json.dumps({'event': 'chunk', 'text': 'partial '}), flush=True)\n"
+                "    print(\"MPSNDArray.mm:788: failed assertion '[MPSTemporaryNDArray initWithDevice:descriptor:] Error: total bytes of NDArray > 2**32'\", flush=True)\n"
+                "    sys.exit(134)\n"
+                "print('OS_STUDIO_LYRICS:' + json.dumps({'event': 'start', 'device': 'cpu'}), flush=True)\n"
+                "print('OS_STUDIO_LYRICS:' + json.dumps({'event': 'chunk', 'text': '[verse]\\nline one\\n'}), flush=True)\n"
+                "print('OS_STUDIO_LYRICS:' + json.dumps({'event': 'chunk', 'text': 'line two\\n'}), flush=True)\n"
+                "open(req['out_json'], 'w', encoding='utf-8').write(json.dumps({'text': '[verse]\\nline one\\nline two', 'device': 'cpu'}))\n",
+                encoding="utf-8",
+            )
+            partials: list[str] = []
+            fake_rep = mock.MagicMock()
+            writer = library.get_writer("qwen4b")
+            prev_force = service._mac_lyrics_force_cpu
+            service._mac_lyrics_force_cpu = False
+            service._cancel.clear()
+            try:
+                with mock.patch.object(device, "is_mps", return_value=True), \
+                     mock.patch.object(device, "bitsandbytes_available", return_value=False), \
+                     mock.patch.object(device, "total_gpu_gb", return_value=48.0), \
+                     mock.patch.object(device, "system_ram_gb", return_value=64.0), \
+                     mock.patch.object(library, "writer_installed", return_value=True), \
+                     mock.patch.object(service, "_make_room"):
+                    out1 = service._run_mac_lyrics_worker(
+                        writer, "sys", "idea", {"max_new_tokens": 128}, fake_rep,
+                        on_text=partials.append, worker_script=str(fake_worker),
+                    )
+                    self.assertIn("line one", out1)
+                    self.assertTrue(service._mac_lyrics_force_cpu)
+                    self.assertIn("", partials)  # cleared partial text before CPU retry
+
+                    # Second call must skip MPS and go straight to CPU
+                    out2 = service._run_mac_lyrics_worker(
+                        writer, "sys", "idea 2", {"max_new_tokens": 128}, fake_rep,
+                        on_text=partials.append, worker_script=str(fake_worker),
+                    )
+                    self.assertIn("line two", out2)
+                devices = log_file.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(devices, ["mps", "cpu", "cpu"])
+            finally:
+                service._mac_lyrics_force_cpu = prev_force
+
 
 if __name__ == "__main__":
     unittest.main()

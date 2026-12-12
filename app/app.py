@@ -170,7 +170,9 @@ class Engine:
                 try:
                     import torch
                     gpu = service.gpu_status()
-                    print(f"[studio] macOS system: {gpu.get('name', 'Apple Silicon')} · "
+                    ver = gpu.get("macos_version") or ""
+                    os_tag = f"macOS {ver}" if ver else "macOS"
+                    print(f"[studio] {os_tag} system: {gpu.get('name', 'Apple Silicon')} · "
                           f"{gpu.get('ram_gb', 0)} GB RAM · {gpu.get('total_gb', 0)} GB GPU budget · "
                           f"PyTorch {torch.__version__}", flush=True)
                 except Exception:

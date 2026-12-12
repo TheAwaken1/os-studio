@@ -53,6 +53,16 @@ def available_ram_gb() -> float:
         return max(0.0, system_ram_gb() * 0.6)
 
 
+def macos_version() -> str:
+    """macOS version string (e.g. '14.6.1' or '15.3'), empty on non-macOS."""
+    if sys.platform != "darwin":
+        return ""
+    try:
+        return str(platform.mac_ver()[0] or "").strip()
+    except Exception:
+        return ""
+
+
 def apple_chip_name() -> str:
     """Human-readable Apple Silicon chip name (e.g. 'Apple M3 Pro'), cached."""
     if _APPLE_CHIP_CACHE:
@@ -202,6 +212,7 @@ def gpu_status() -> dict:
             "total_gb": round(total, 1),
             "used_gb": round(used, 1),
             "ram_gb": round(system_ram_gb(), 1),
+            "macos_version": macos_version(),
         }
     return {"available": False, "backend": "cpu"}
 

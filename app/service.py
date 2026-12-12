@@ -122,14 +122,15 @@ _lyrics_model = None
 _lyrics_writer = None             # id of the writer currently on the GPU
 _mlx_proc = None
 _mlx_proc_lock = threading.Lock()
+_lyrics_proc = None
+_lyrics_proc_lock = threading.Lock()
+_mac_lyrics_force_cpu = False
 
 
-def _kill_mlx_proc() -> None:
-    """Terminate an active MLX worker subprocess so macOS reclaims Metal RAM at once."""
-    global _mlx_proc
-    with _mlx_proc_lock:
-        proc = _mlx_proc
-        _mlx_proc = None
+def _kill_proc(lock, get_proc, clear_proc) -> None:
+    with lock:
+        proc = get_proc()
+        clear_proc()
     if proc is None or proc.poll() is not None:
         return
     try:
@@ -141,6 +142,18 @@ def _kill_mlx_proc() -> None:
             proc.wait(timeout=5)
     except Exception:
         pass
+
+
+def _kill_mlx_proc() -> None:
+    """Terminate an active MLX worker subprocess so macOS reclaims Metal RAM at once."""
+    global _mlx_proc
+    _kill_proc(_mlx_proc_lock, lambda: _mlx_proc, lambda: globals().__setitem__("_mlx_proc", None))
+
+
+def _kill_lyrics_proc() -> None:
+    """Terminate an active Mac lyrics worker subprocess immediately on Cancel."""
+    global _lyrics_proc
+    _kill_proc(_lyrics_proc_lock, lambda: _lyrics_proc, lambda: globals().__setitem__("_lyrics_proc", None))
 
 
 class Cancelled(RuntimeError):
@@ -266,6 +279,7 @@ def cancel():
     import comfy.model_management as mm
     _cancel.set()
     _kill_mlx_proc()
+    _kill_lyrics_proc()
     _drop_acemusic()
     mm.interrupt_current_processing(True)
 
@@ -293,7 +307,7 @@ def _release_after_cancel(exc: BaseException) -> None:
         seen.add(id(exc))
         traceback.clear_frames(exc.__traceback__)
         exc = exc.__context__
-    for release in (_kill_mlx_proc, _drop_acemusic, _drop_lyrics_model, _drop_yue2, _drop_native, _park_voice_models,
+    for release in (_kill_mlx_proc, _kill_lyrics_proc, _drop_acemusic, _drop_lyrics_model, _drop_yue2, _drop_native, _park_voice_models,
                     mm.unload_all_models, mm.cleanup_models, mm.soft_empty_cache):
         try:
             release()
@@ -315,7 +329,7 @@ def _release_after_oom(exc: BaseException) -> None:
         seen.add(id(cur))
         traceback.clear_frames(cur.__traceback__)
         cur = cur.__context__
-    for release in (_kill_mlx_proc, _drop_acemusic, _drop_lyrics_model, _drop_sheetsage, _drop_yue2, _drop_native, _park_voice_models,
+    for release in (_kill_mlx_proc, _kill_lyrics_proc, _drop_acemusic, _drop_lyrics_model, _drop_sheetsage, _drop_yue2, _drop_native, _park_voice_models,
                     mm.unload_all_models, mm.cleanup_models, mm.soft_empty_cache):
         try:
             release()
@@ -474,6 +488,212 @@ def _load_lyrics_model(writer: dict, rep):
           f"({_device.allocated_gb():.1f} GiB)", flush=True)
 
 
+def _use_mac_lyrics_worker() -> bool:
+    """On macOS, isolate Qwen3-VL lyrics/style in a child process so native Apple
+    Metal assertions (e.g. MPSTemporaryNDArray > 2**32 -> Abort trap: 6) cannot
+    kill the OS Studio server and can automatically fall back to CPU."""
+    return sys.platform == "darwin" and not _device.is_cuda()
+
+
+def _is_mps_worker_crash(rc: int, tail_lines: list[str]) -> bool:
+    """True when a Mac lyrics worker failed due to a native signal or MPS/Metal error."""
+    if rc < 0 or rc >= 128:
+        return True
+    blob = "\n".join(tail_lines).lower()
+    markers = (
+        "mpsndarray",
+        "mpstemporaryndarray",
+        "total bytes of ndarray",
+        "abort trap",
+        "metalperformanceshaders",
+        "mpsgraph",
+        "mps backend",
+        "failed assertion",
+    )
+    return any(m in blob for m in markers)
+
+
+def _exec_mac_lyrics_worker(
+    model_dir: str,
+    writer_id: str,
+    system_prompt: str,
+    user_prompt: str,
+    sampling: dict,
+    device: str,
+    rep,
+    *,
+    on_text=None,
+    expected_chars: float = 500.0,
+    stream: bool = True,
+    worker_script: str | None = None,
+) -> tuple[int, str, list[str]]:
+    global _lyrics_proc
+    import collections
+    import json
+    import subprocess
+    import tempfile
+
+    worker = worker_script or os.path.join(APP_ROOT, "engine", "mac_lyrics_worker.py")
+    if not os.path.isfile(worker):
+        raise FileNotFoundError(f"Mac lyrics worker script is missing: {worker}")
+    prefix = "OS_STUDIO_LYRICS:"
+    tail: collections.deque[str] = collections.deque(maxlen=25)
+    pieces: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="os_studio_lyrics_") as tmp:
+        req_path = os.path.join(tmp, "request.json")
+        out_json = os.path.join(tmp, "result.json")
+        req = {
+            "model_dir": model_dir,
+            "writer_id": writer_id,
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+            "sampling": dict(sampling),
+            "device": device,
+            "gpu_gb": float(_device.total_gpu_gb() if device == "mps" else 0.0),
+            "ram_gb": float(_device.system_ram_gb() or 24.0),
+            "stream": bool(stream),
+            "out_json": out_json,
+        }
+        with open(req_path, "w", encoding="utf-8") as fh:
+            json.dump(req, fh, ensure_ascii=False)
+
+        env = dict(os.environ, PYTHONUTF8="1", PYTHONUNBUFFERED="1")
+        proc = subprocess.Popen(
+            [sys.executable, "-u", worker, req_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            env=env,
+        )
+        with _lyrics_proc_lock:
+            _lyrics_proc = proc
+        try:
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                line = raw.rstrip("\r\n")
+                if not line:
+                    continue
+                if line.startswith(prefix):
+                    try:
+                        ev = json.loads(line[len(prefix):])
+                        kind = ev.get("event")
+                        if kind == "start":
+                            rep.start("write")
+                        elif kind == "reset":
+                            pieces.clear()
+                        elif kind == "chunk":
+                            chunk = str(ev.get("text") or "")
+                            if chunk:
+                                pieces.append(chunk)
+                                joined = "".join(pieces)
+                                rep.frac(min(0.97, len(joined) / max(1.0, expected_chars)))
+                                if on_text:
+                                    on_text(tidy_lyrics(joined))
+                    except Exception:
+                        pass
+                else:
+                    tail.append(line)
+                    print(line, flush=True)
+                if _cancel.is_set():
+                    _kill_lyrics_proc()
+                    raise Cancelled("Cancelled")
+            rc = proc.wait()
+        finally:
+            with _lyrics_proc_lock:
+                if _lyrics_proc is proc:
+                    _lyrics_proc = None
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+
+        if _cancel.is_set():
+            raise Cancelled("Cancelled")
+        if rc != 0:
+            return rc, "", list(tail)
+        if not os.path.isfile(out_json):
+            return 1, "", list(tail) + ["Mac lyrics worker finished without writing output."]
+        with open(out_json, encoding="utf-8") as fh:
+            meta = json.load(fh)
+        return 0, str(meta.get("text") or ""), list(tail)
+
+
+def _run_mac_lyrics_worker(
+    writer: dict,
+    system_prompt: str,
+    user_prompt: str,
+    sampling: dict,
+    rep,
+    *,
+    on_text=None,
+    expected_chars: float = 500.0,
+    stream: bool = True,
+    worker_script: str | None = None,
+) -> str:
+    """Run Qwen3-VL lyrics/style in an isolated Mac worker with automatic CPU fallback."""
+    global _mac_lyrics_force_cpu
+
+    if writer["bits"] != 16 and not _device.bitsandbytes_available():
+        fallback_id = "qwen2b" if _device.total_gpu_gb() < 14 else "qwen4b"
+        print(f"[studio] bitsandbytes unavailable on mps; using '{fallback_id}' in bfloat16", flush=True)
+        writer = library.get_writer(fallback_id)
+
+    path = library.writer_dir(writer)
+    if not library.writer_installed(writer):
+        rep.start("download")
+        from huggingface_hub import snapshot_download
+        print(f"[studio] downloading {writer['repo']} ({writer['download_gb']} GB) to {path}", flush=True)
+        snapshot_download(writer["repo"], local_dir=path)
+        _check()
+    else:
+        rep.skip("download")
+
+    _drop_lyrics_model()
+    rep.start("load")
+    _make_room(writer["vram_gb"] + 1.0, keep="lyrics")
+    _check()
+
+    first_dev = "cpu" if (_mac_lyrics_force_cpu or not _device.is_mps()) else "mps"
+    rc, text, tail = _exec_mac_lyrics_worker(
+        path, writer["id"], system_prompt, user_prompt, sampling, first_dev, rep,
+        on_text=on_text, expected_chars=expected_chars, stream=stream,
+        worker_script=worker_script,
+    )
+    if rc != 0 and first_dev == "mps" and _is_mps_worker_crash(rc, tail):
+        _mac_lyrics_force_cpu = True
+        print(
+            f"[studio] Mac MPS lyrics crashed (Metal NDArray/MPS abort, exit {rc}); "
+            "retrying on CPU and using CPU for lyrics this session",
+            flush=True,
+        )
+        if on_text:
+            on_text("")
+        rep.start("load")
+        rc, text, tail = _exec_mac_lyrics_worker(
+            path, writer["id"], system_prompt, user_prompt, sampling, "cpu", rep,
+            on_text=on_text, expected_chars=expected_chars, stream=stream,
+            worker_script=worker_script,
+        )
+    if rc != 0:
+        err_detail = "\n".join(tail[-6:])
+        raise RuntimeError(
+            f"Mac lyrics worker exited with code {rc}."
+            + (f"\n{err_detail}" if err_detail else "")
+        )
+    return text
+
+
 def write_lyrics(idea: str, on_text=None, writer: str = "", structure=None, lines=None,
                  target_seconds=None, memory: str = "auto") -> str:
     """Idea -> lyrics in the requested song shape (library.clean_structure).
@@ -500,6 +720,17 @@ def write_lyrics(idea: str, on_text=None, writer: str = "", structure=None, line
             ("load", "Waking up the lyrics writer", 55, 60),
             ("write", "Writing lyrics", 15)])
         try:
+            if globals().get("_use_mac_lyrics_worker", lambda: False)():
+                print(f"[studio] song shape: {' '.join(structure)} · {plan['counts']} lines "
+                      f"· estimated {plan['estimated_seconds']} s (approximate)", flush=True)
+                text = _run_mac_lyrics_worker(
+                    spec, system_prompt, idea, sampling, rep,
+                    on_text=on_text, expected_chars=expected_chars, stream=True,
+                )
+                _check()
+                rep.finish()
+                return library.fit_lyrics(tidy_lyrics(text), structure, lines, counts=counts)
+
             if _lyrics_model is not None and _lyrics_writer != spec["id"]:
                 _drop_lyrics_model()                    # switching writers
             if _lyrics_model is None:
@@ -522,6 +753,8 @@ def write_lyrics(idea: str, on_text=None, writer: str = "", structure=None, line
             model_dev = getattr(model, "device", None)
             run_dev = str(model_dev) if isinstance(model_dev, (str, getattr(torch, "device", tuple()))) else dev
             inputs = proc(text=[prompt], return_tensors="pt").to(run_dev)
+            print(f"[studio] lyrics prompt: {int(inputs['input_ids'].shape[1])} tokens · "
+                  f"budget {sampling['max_new_tokens']} tokens · device {run_dev}", flush=True)
             pieces: list[str] = []
 
             class Live(TextStreamer):
@@ -599,6 +832,17 @@ def write_style(idea: str, engine: str = "yue2", writer: str = "") -> dict:
             ("load", "Waking up the lyrics writer", 55, 60),
             ("write", "Writing the style", 15, 8)])
         try:
+            if globals().get("_use_mac_lyrics_worker", lambda: False)():
+                text = _run_mac_lyrics_worker(
+                    spec, library.style_writer_prompt(engine), idea,
+                    dict(LYRICS_SAMPLING, max_new_tokens=160), rep, stream=False,
+                )
+                _check()
+                result = library.parse_style_reply(text)
+                print(f"[studio] style for {engine}: {result['name']} — {result['style']}", flush=True)
+                rep.finish()
+                return result
+
             if _lyrics_model is not None and _lyrics_writer != spec["id"]:
                 _drop_lyrics_model()
             if _lyrics_model is None:
