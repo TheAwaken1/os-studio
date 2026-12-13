@@ -15,7 +15,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 
+APP_VERSION = "v1.7.3"
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE_SECONDS = 6 * 3600
 USER_AGENT = "OS-Studio-update-check"
@@ -95,6 +97,76 @@ def check(repo_dir: str = REPO_DIR, fetch=_fetch_json) -> dict:
     except (urllib.error.URLError, OSError, ValueError):
         pass                                                # no releases yet: the compare link still works
     return result
+
+
+def _peel_tag(git_dir: str, sha: str) -> str:
+    """Resolve an annotated git tag object to its commit SHA without calling git."""
+    obj_path = os.path.join(git_dir, "objects", sha[:2], sha[2:])
+    try:
+        with open(obj_path, "rb") as fh:
+            raw = zlib.decompress(fh.read())
+        if raw.startswith(b"tag "):
+            body = raw.split(b"\x00", 1)[1].decode("utf-8", "ignore")
+            m = re.search(r"^object ([0-9a-f]{40})$", body, re.M)
+            if m:
+                return m.group(1)
+    except (OSError, zlib.error, IndexError):
+        pass
+    return sha
+
+
+def read_tag(git_dir: str, sha: str | None) -> str | None:
+    """Return the version tag pointing at `sha` (if any), read directly from .git."""
+    if not sha or not os.path.isdir(git_dir):
+        return None
+    matches: list[str] = []
+    tags_dir = os.path.join(git_dir, "refs", "tags")
+    if os.path.isdir(tags_dir):
+        try:
+            for name in os.listdir(tags_dir):
+                target = (_read(os.path.join(tags_dir, name)) or "").strip()
+                if re.fullmatch(r"[0-9a-f]{40}", target):
+                    if target == sha or _peel_tag(git_dir, target) == sha:
+                        matches.append(name)
+        except OSError:
+            pass
+    last_tag = None
+    for line in (_read(os.path.join(git_dir, "packed-refs")) or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("^"):
+            if last_tag and line[1:] == sha:
+                matches.append(last_tag)
+            last_tag = None
+            continue
+        parts = line.split()
+        if len(parts) == 2 and parts[1].startswith("refs/tags/") and re.fullmatch(r"[0-9a-f]{40}", parts[0]):
+            tag_name = parts[1][len("refs/tags/"):]
+            if parts[0] == sha:
+                matches.append(tag_name)
+            last_tag = tag_name
+        else:
+            last_tag = None
+    if not matches:
+        return None
+
+    def _ver_key(tag: str):
+        nums = [int(x) for x in re.findall(r"\d+", tag)]
+        return (1 if tag.startswith("v") else 0, nums, tag)
+
+    return max(set(matches), key=_ver_key)
+
+
+def current_version(repo_dir: str = REPO_DIR) -> dict:
+    """Return the installed OS Studio version and short commit SHA."""
+    git_dir = os.path.join(repo_dir, ".git")
+    sha, _branch = read_head(git_dir) if os.path.isdir(git_dir) else (None, None)
+    tag = read_tag(git_dir, sha) if sha else None
+    version = tag or APP_VERSION
+    commit = sha[:7] if sha else ""
+    full = f"{version} ({commit})" if commit else version
+    return {"version": version, "commit": commit, "label": version, "full": full}
 
 
 def cached_check() -> dict:

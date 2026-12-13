@@ -85,6 +85,42 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertFalse(update_check.check(self.tmp.name, self.fetch_with({}))['available'])
         self.assertEqual(self.calls, [])
 
+    def test_current_version_reads_tag_and_falls_back_cleanly(self):
+        # No .git folder -> embedded APP_VERSION without commit
+        no_git = update_check.current_version(self.tmp.name)
+        self.assertEqual(no_git['version'], update_check.APP_VERSION)
+        self.assertEqual(no_git['commit'], '')
+        self.assertEqual(no_git['full'], update_check.APP_VERSION)
+
+        # Repo with loose lightweight tag on HEAD
+        root = fake_repo(self.tmp.name)
+        tags_dir = Path(root, '.git', 'refs', 'tags')
+        tags_dir.mkdir(parents=True, exist_ok=True)
+        (tags_dir / 'v1.9.0').write_text(OLD + '\n')
+        ver = update_check.current_version(root)
+        self.assertEqual(ver['version'], 'v1.9.0')
+        self.assertEqual(ver['commit'], OLD[:7])
+        self.assertEqual(ver['label'], 'v1.9.0')
+        self.assertEqual(ver['full'], f'v1.9.0 ({OLD[:7]})')
+
+        # Repo with peeled annotated tag in packed-refs
+        (tags_dir / 'v1.9.0').unlink()
+        Path(root, '.git', 'packed-refs').write_text(
+            '# pack-refs with: peeled\n'
+            f'{"d" * 40} refs/tags/v2.0.1\n'
+            f'^{OLD}\n'
+        )
+        ver2 = update_check.current_version(root)
+        self.assertEqual(ver2['version'], 'v2.0.1')
+        self.assertEqual(ver2['commit'], OLD[:7])
+
+        # Repo without matching tag -> falls back to APP_VERSION + commit
+        Path(root, '.git', 'packed-refs').unlink()
+        ver3 = update_check.current_version(root)
+        self.assertEqual(ver3['version'], update_check.APP_VERSION)
+        self.assertEqual(ver3['commit'], OLD[:7])
+        self.assertEqual(ver3['full'], f'{update_check.APP_VERSION} ({OLD[:7]})')
+
 
 if __name__ == '__main__':
     unittest.main()

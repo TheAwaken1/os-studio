@@ -3351,6 +3351,14 @@
     drawViz();
     try {
       const data = await api("/api/state");
+      if (data.version && data.version.label) {
+        const vEl = $("appVersion");
+        if (vEl) {
+          vEl.textContent = data.version.label;
+          vEl.title = `OS Studio ${data.version.full || data.version.label}`;
+          vEl.hidden = false;
+        }
+      }
       state.presets = data.presets;
       state.styleLibrary = data.style_library || [];
       state.styleSets = { yue2: { presets: state.presets, library: state.styleLibrary, hidden: 0 } };

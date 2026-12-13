@@ -53,7 +53,14 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
   box-shadow: 0 6px 22px rgba(254, 189, 73, .28);
 }
 .logo svg { width: 26px; height: 26px; fill: var(--ink); stroke: none; }
+.brand-title { display: flex; align-items: baseline; gap: 8px; }
 .brand h1 { font-size: 19px; font-weight: 700; letter-spacing: -.01em; }
+.brand-ver {
+  font-family: var(--mono); font-size: 11px; font-weight: 600; line-height: 1;
+  padding: 3px 7px; border-radius: 999px;
+  color: var(--muted); background: var(--panel); border: 1px solid var(--line);
+}
+.brand-ver[hidden] { display: none; }
 .brand p { color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .brand-link { color: var(--mint); text-decoration: none; }
 .brand-link:hover, .brand-link:focus-visible { text-decoration: underline; }

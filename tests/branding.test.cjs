@@ -12,7 +12,9 @@ for (const app of [path.join(root, 'app')]) {
     assert.match(html, /Create\. Sing\. Listen\./);
     assert.match(html, /Open-source music models/);
     assert.match(html, /OS means Open Source/);
+    assert.match(html, /id="appVersion"/);
     assert.match(js, /album: "OS Studio"/);
+    assert.match(js, /data\.version/);
     assert.doesNotMatch(js, /Song Studio isn't responding/);
   });
 }

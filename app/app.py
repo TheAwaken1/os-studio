@@ -166,6 +166,11 @@ class Engine:
             self.service = service
             self.state = "ready"
             print("[studio] engine ready", flush=True)
+            try:
+                ver = update_check.current_version()
+                print(f"[studio] OS Studio {ver['full']}", flush=True)
+            except Exception:
+                pass
             if sys.platform == "darwin":
                 try:
                     import torch
@@ -402,6 +407,7 @@ def state():
                             else library.pick_song_model((_gpu() or {}).get("total_gb") or 99.0)),
         "models": library.model_check(),
         "songs_dir": library.OUTPUT_DIR,
+        "version": update_check.current_version(),
     }
 
 
