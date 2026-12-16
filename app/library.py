@@ -977,7 +977,10 @@ def acemusic_flash_installed() -> bool:
                 return any(it)
         except OSError:
             return False
-    has_lm = any(_nonempty(os.path.join(mdir, name)) for name in ("lm", "lm-int8", "lm-int4"))
+    has_lm = any(
+        _nonempty(os.path.join(mdir, name))
+        for name in ("lm", "lm-int8", "lm-int4", "lm-fp8", "lm-mxfp8", "lm-mlx-4bit", "lm-mlx-8bit")
+    )
     return has_lm and _nonempty(os.path.join(mdir, "dit")) and _nonempty(os.path.join(mdir, "decoder"))
 
 

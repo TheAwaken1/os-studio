@@ -45,6 +45,110 @@ class AceMusicFlashTests(unittest.TestCase):
             bin_path.write_bytes(b"bin")
             self.assertTrue(acemusic_flash.is_installed(tmp))
 
+    def test_models_installed_recognizes_mlx_and_fp8_lm_folders(self):
+        for lm_dir in ("lm-mlx-4bit", "lm-mlx-8bit", "lm-fp8", "lm-mxfp8"):
+            with tempfile.TemporaryDirectory() as tmp:
+                mdir = Path(acemusic_flash.models_path(tmp))
+                for sub in (lm_dir, "dit", "decoder"):
+                    (mdir / sub).mkdir(parents=True, exist_ok=True)
+                    (mdir / sub / "config.json").write_text("{}", encoding="utf-8")
+                self.assertTrue(acemusic_flash.models_installed(tmp), lm_dir)
+                bin_path = Path(acemusic_flash.managed_binary_path(tmp))
+                bin_path.parent.mkdir(parents=True, exist_ok=True)
+                bin_path.write_bytes(b"bin")
+                with patch.object(library, "MODELS_DIR", tmp):
+                    self.assertTrue(library.acemusic_flash_installed(), lm_dir)
+
+    def test_install_binary_upgrades_outdated_version_and_falls_back_offline(self):
+        import urllib.error
+        import zipfile
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_path = Path(acemusic_flash.managed_binary_path(tmp))
+            bin_path.parent.mkdir(parents=True, exist_ok=True)
+            bin_path.write_bytes(b"old-bin")
+
+            # Up-to-date binary is reused without downloading.
+            with patch.object(acemusic_flash, "binary_version", return_value=(0, 3, 0)), \
+                 patch.object(acemusic_flash, "_download_file") as dl:
+                got = acemusic_flash.install_binary(tmp)
+                self.assertEqual(got, str(bin_path))
+                dl.assert_not_called()
+
+            # Outdated binary falls back cleanly when offline.
+            with patch.object(acemusic_flash, "binary_version", return_value=(0, 1, 0)), \
+                 patch.object(acemusic_flash, "stop_service"), \
+                 patch.object(acemusic_flash, "_download_file", side_effect=urllib.error.URLError("offline")):
+                got = acemusic_flash.install_binary(tmp)
+                self.assertEqual(got, str(bin_path))
+                self.assertEqual(bin_path.read_bytes(), b"old-bin")
+
+            # Outdated binary is replaced when download succeeds.
+            exe_name = bin_path.name
+            zbuf = io.BytesIO()
+            with zipfile.ZipFile(zbuf, "w") as zf:
+                zf.writestr(exe_name, b"new-bin-030")
+            archive_bytes = zbuf.getvalue()
+            sha_text = hashlib.sha256(archive_bytes).hexdigest() + "  acemusic-windows-amd64.zip\n"
+
+            def fake_download(url, dest):
+                Path(dest).write_bytes(sha_text.encode("utf-8") if url.endswith(".sha256") else archive_bytes)
+
+            with patch.object(acemusic_flash, "_release_asset_name", return_value="acemusic-windows-amd64.zip"), \
+                 patch.object(acemusic_flash, "binary_version", side_effect=[(0, 1, 0), (0, 3, 0)]), \
+                 patch.object(acemusic_flash, "stop_service") as stop_mock, \
+                 patch.object(acemusic_flash, "_download_file", side_effect=fake_download):
+                got = acemusic_flash.install_binary(tmp)
+                self.assertEqual(got, str(bin_path))
+                self.assertEqual(bin_path.read_bytes(), b"new-bin-030")
+                stop_mock.assert_called_once()
+
+    def test_ensure_installed_reruns_setup_on_version_change_and_pins_model_flash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(acemusic_flash.acemusic_root(tmp))
+            root.mkdir(parents=True, exist_ok=True)
+            (root / ".setup_ok").write_text("ok\n", encoding="utf-8")
+            fake_bin = acemusic_flash.managed_binary_path(tmp)
+            ran = []
+
+            def fake_run(cmd, env, check_cancel=None, label="ACE-Flash"):
+                ran.append(cmd)
+                return ""
+
+            with patch.object(acemusic_flash, "install_binary", return_value=fake_bin), \
+                 patch.object(acemusic_flash, "binary_version", return_value=(0, 3, 0)), \
+                 patch.object(acemusic_flash, "_run_cli", side_effect=fake_run):
+                acemusic_flash.ensure_installed(tmp)
+
+            self.assertEqual(ran[0], [fake_bin, "setup", "--model", "flash"])
+            self.assertEqual(ran[1][:4], [fake_bin, "download", "--model", "flash"])
+            self.assertEqual((root / ".setup_ok").read_text(encoding="utf-8").strip(), "ok:0.3.0")
+
+            # Second run with same version skips setup.
+            ran.clear()
+            for sub in ("lm-int8", "dit", "decoder"):
+                p = Path(acemusic_flash.models_path(tmp)) / sub
+                p.mkdir(parents=True, exist_ok=True)
+                (p / "config.json").write_text("{}", encoding="utf-8")
+            with patch.object(acemusic_flash, "install_binary", return_value=fake_bin), \
+                 patch.object(acemusic_flash, "binary_version", return_value=(0, 3, 0)), \
+                 patch.object(acemusic_flash, "_run_cli", side_effect=fake_run):
+                acemusic_flash.ensure_installed(tmp)
+            self.assertEqual(ran, [])
+
+    def test_ensure_installed_omits_model_flag_for_v01_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = acemusic_flash.managed_binary_path(tmp)
+            ran = []
+            with patch.object(acemusic_flash, "install_binary", return_value=fake_bin), \
+                 patch.object(acemusic_flash, "binary_version", return_value=(0, 1, 0)), \
+                 patch.object(acemusic_flash, "_run_cli", side_effect=lambda cmd, **kw: ran.append(cmd) or ""):
+                acemusic_flash.ensure_installed(tmp)
+            self.assertEqual(ran[0], [fake_bin, "setup"])
+            self.assertEqual(ran[1][:2], [fake_bin, "download"])
+            self.assertNotIn("--model", ran[1])
+
     def test_cli_env_strips_inherited_uv_vars(self):
         with patch.dict(os.environ, {"UV_PYTHON_PREFERENCE": "only-managed", "KEEP_ME": "1"}):
             env = acemusic_flash._cli_env()

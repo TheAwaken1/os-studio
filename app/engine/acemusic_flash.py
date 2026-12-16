@@ -21,6 +21,7 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -34,6 +35,9 @@ import urllib.request
 import zipfile
 
 RELEASE_BASE = "https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download"
+MIN_VERSION = (0, 3, 0)
+LM_DIRS = ("lm", "lm-int8", "lm-int4", "lm-fp8", "lm-mxfp8", "lm-mlx-4bit", "lm-mlx-8bit")
+_VERSION_RE = re.compile(r"\b(\d+)\.(\d+)\.(\d+)\b")
 _LOCK = threading.Lock()
 _ACTIVE_HOST: str | None = None
 _ACTIVE_BIN: str | None = None
@@ -82,8 +86,53 @@ def _has_dir_files(path: str) -> bool:
 
 def models_installed(models_dir: str) -> bool:
     mdir = models_path(models_dir)
-    has_lm = any(_has_dir_files(os.path.join(mdir, name)) for name in ("lm", "lm-int8", "lm-int4"))
+    has_lm = any(_has_dir_files(os.path.join(mdir, name)) for name in LM_DIRS)
     return has_lm and _has_dir_files(os.path.join(mdir, "dit")) and _has_dir_files(os.path.join(mdir, "decoder"))
+
+
+def binary_version(binary: str) -> tuple[int, int, int] | None:
+    """Return (major, minor, patch) from `acemusic --version`, or None if unavailable."""
+    if not binary or not os.path.isfile(binary):
+        return None
+    try:
+        res = subprocess.run(
+            [binary, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            env=_cli_env(),
+        )
+    except Exception:
+        return None
+    text = f"{res.stdout or ''} {res.stderr or ''}"
+    m = _VERSION_RE.search(text)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def _version_str(ver: tuple[int, int, int] | None) -> str:
+    return ".".join(str(x) for x in ver) if ver else ""
+
+
+def _replace_binary(src: str, dest: str) -> None:
+    """Atomically replace `dest`, rotating aside a locked Windows binary if needed."""
+    try:
+        os.replace(src, dest)
+        return
+    except PermissionError:
+        if os.name != "nt" or not os.path.exists(dest):
+            raise
+    prev = dest + ".previous"
+    if os.path.exists(prev):
+        try:
+            os.remove(prev)
+        except OSError:
+            os.replace(prev, f"{dest}.stale.{int(time.time())}")
+    os.replace(dest, prev)
+    os.replace(src, dest)
 
 
 def is_installed(models_dir: str) -> bool:
@@ -122,50 +171,75 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest().lower()
 
 
-def install_binary(models_dir: str) -> str:
-    """Download and verify the prebuilt `acemusic` executable into `<models_dir>/acemusic_flash/bin`."""
+def install_binary(models_dir: str, min_version: tuple[int, int, int] = MIN_VERSION) -> str:
+    """Download and verify the prebuilt `acemusic` executable into `<models_dir>/acemusic_flash/bin`.
+
+    Upgrades automatically when an existing binary is older than `min_version`. If offline
+    while an older working binary is already present, falls back to it with a warning.
+    """
     existing = find_binary(models_dir)
-    if existing:
+    existing_ver = binary_version(existing) if existing else None
+    if existing and existing_ver is not None and existing_ver >= min_version:
         return existing
+
     asset = _release_asset_name()
     target = managed_binary_path(models_dir)
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="os_studio_acemusic_bin_") as tmp:
-        archive_path = os.path.join(tmp, asset)
-        sha_path = archive_path + ".sha256"
-        print(f"[ACE-Flash] downloading {asset}", flush=True)
-        _download_file(f"{RELEASE_BASE}/{asset}", archive_path)
-        _download_file(f"{RELEASE_BASE}/{asset}.sha256", sha_path)
-        expected = open(sha_path, encoding="utf-8").read().strip().split()[0].lower()
-        got = _sha256_file(archive_path)
-        if expected and got != expected:
-            raise RuntimeError(f"SHA-256 mismatch for {asset} (got {got[:12]}, expected {expected[:12]}).")
-        exe_name = os.path.basename(target)
-        extracted = None
-        if asset.endswith(".zip"):
-            with zipfile.ZipFile(archive_path, "r") as zf:
-                for member in zf.namelist():
-                    if os.path.basename(member).lower() == exe_name.lower():
-                        with zf.open(member) as src, open(target + ".part", "wb") as dst:
-                            shutil.copyfileobj(src, dst)
-                        extracted = target + ".part"
-                        break
-        else:
-            with tarfile.open(archive_path, "r:gz") as tf:
-                for member in tf.getmembers():
-                    if member.isfile() and os.path.basename(member.name) == exe_name:
-                        src = tf.extractfile(member)
-                        if src is not None:
-                            with src, open(target + ".part", "wb") as dst:
+    if existing:
+        stop_service()
+        old_label = _version_str(existing_ver) or "unknown"
+        print(
+            f"[ACE-Flash] upgrading acemusic CLI ({old_label} -> >= {_version_str(min_version)})",
+            flush=True,
+        )
+    try:
+        with tempfile.TemporaryDirectory(prefix="os_studio_acemusic_bin_") as tmp:
+            archive_path = os.path.join(tmp, asset)
+            sha_path = archive_path + ".sha256"
+            print(f"[ACE-Flash] downloading {asset}", flush=True)
+            _download_file(f"{RELEASE_BASE}/{asset}", archive_path)
+            _download_file(f"{RELEASE_BASE}/{asset}.sha256", sha_path)
+            with open(sha_path, encoding="utf-8") as fh:
+                expected = fh.read().strip().split()[0].lower()
+            got = _sha256_file(archive_path)
+            if expected and got != expected:
+                raise RuntimeError(f"SHA-256 mismatch for {asset} (got {got[:12]}, expected {expected[:12]}).")
+            exe_name = os.path.basename(target)
+            extracted = None
+            if asset.endswith(".zip"):
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    for member in zf.namelist():
+                        if os.path.basename(member).lower() == exe_name.lower():
+                            with zf.open(member) as src, open(target + ".part", "wb") as dst:
                                 shutil.copyfileobj(src, dst)
                             extracted = target + ".part"
                             break
-        if not extracted or not os.path.isfile(extracted):
-            raise RuntimeError(f"Could not find {exe_name} inside {asset}.")
-        os.replace(extracted, target)
-        if os.name != "nt":
-            os.chmod(target, 0o755)
-    print(f"[ACE-Flash] installed binary at {target}", flush=True)
+            else:
+                with tarfile.open(archive_path, "r:gz") as tf:
+                    for member in tf.getmembers():
+                        if member.isfile() and os.path.basename(member.name) == exe_name:
+                            src = tf.extractfile(member)
+                            if src is not None:
+                                with src, open(target + ".part", "wb") as dst:
+                                    shutil.copyfileobj(src, dst)
+                                extracted = target + ".part"
+                                break
+            if not extracted or not os.path.isfile(extracted):
+                raise RuntimeError(f"Could not find {exe_name} inside {asset}.")
+            _replace_binary(extracted, target)
+            if os.name != "nt":
+                os.chmod(target, 0o755)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        if existing:
+            print(
+                f"[ACE-Flash] warning: could not download update ({exc}); keeping existing {existing}",
+                flush=True,
+            )
+            return existing
+        raise
+    new_ver = _version_str(binary_version(target))
+    ver_note = f" (v{new_ver})" if new_ver else ""
+    print(f"[ACE-Flash] installed binary at {target}{ver_note}", flush=True)
     return target
 
 
@@ -232,7 +306,7 @@ def _cli_env() -> dict[str, str]:
 
 
 def ensure_installed(models_dir: str, check_cancel=None) -> str:
-    """Install the `acemusic` executable, its isolated Python env, and model weights (once)."""
+    """Install/upgrade the `acemusic` executable, its isolated Python env, and model weights."""
     binary = install_binary(models_dir)
     if check_cancel:
         check_cancel()
@@ -241,17 +315,32 @@ def ensure_installed(models_dir: str, check_cancel=None) -> str:
     os.makedirs(out_path(models_dir), exist_ok=True)
     env = _cli_env()
 
+    ver = binary_version(binary)
+    ver_str = _version_str(ver)
+    supports_model_flag = bool(ver and ver >= (0, 2, 0))
+    model_args = ["--model", "flash"] if supports_model_flag else []
+
     marker = os.path.join(acemusic_root(models_dir), ".setup_ok")
-    if not os.path.isfile(marker):
-        print("[ACE-Flash] preparing isolated ACE Music runtime (one-time)...", flush=True)
-        _run_cli([binary, "setup"], env=env, check_cancel=check_cancel)
+    expected_marker = f"ok:{ver_str}" if ver_str else "ok"
+    current_marker = ""
+    if os.path.isfile(marker):
+        try:
+            with open(marker, encoding="utf-8") as fh:
+                current_marker = fh.read().strip()
+        except OSError:
+            current_marker = ""
+    needs_setup = (not current_marker) or (bool(ver_str) and current_marker != expected_marker)
+    if needs_setup:
+        ver_note = f" v{ver_str}" if ver_str else ""
+        print(f"[ACE-Flash] preparing isolated ACE Music runtime{ver_note}...", flush=True)
+        _run_cli([binary, "setup", *model_args], env=env, check_cancel=check_cancel)
         with open(marker, "w", encoding="utf-8") as fh:
-            fh.write("ok\n")
+            fh.write(expected_marker + "\n")
     if check_cancel:
         check_cancel()
     if not models_installed(models_dir):
         print(f"[ACE-Flash] downloading ACE Music v1 Flash weights into {mdir}...", flush=True)
-        _run_cli([binary, "download", "--models", mdir], env=env, check_cancel=check_cancel)
+        _run_cli([binary, "download", *model_args, "--models", mdir], env=env, check_cancel=check_cancel)
     return binary
 
 
@@ -329,7 +418,7 @@ def stop_service() -> None:
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except Exception:
                 pass
-    deadline = time.monotonic() + 25.0
+    deadline = time.monotonic() + 35.0
     while time.monotonic() < deadline:
         if not _service_alive(host):
             break
@@ -352,7 +441,9 @@ def start_service(models_dir: str, check_cancel=None) -> str:
     host = f"http://127.0.0.1:{port}"
     env = dict(_cli_env(), ACEMUSIC_HOST=host)
     print(f"[ACE-Flash] starting local service on {host}...", flush=True)
-    cmd = [binary, "service", "start", "--models", mdir, "--out", odir, "--port", str(port), "--json"]
+    ver = binary_version(binary)
+    model_args = ["--model", "flash"] if (ver and ver >= (0, 2, 0)) else []
+    cmd = [binary, "service", "start", *model_args, "--models", mdir, "--out", odir, "--port", str(port), "--json"]
     output = _run_cli(cmd, env=env, check_cancel=check_cancel)
     for line in reversed(output.splitlines()):
         line = line.strip()
