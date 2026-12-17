@@ -955,6 +955,17 @@ ACEMUSIC_FLASH_MODEL = {
     "download_gb": 13.0,
 }
 
+ACEMUSIC_HYBRID_MODEL = {
+    "id": "acemusic-flash-yue2",
+    "kind": "acemusic_yue2",
+    "name": "ACE Music v1 Flash + YuE2 audio (hybrid)",
+    "note": "Flash composition · YuE2 high-fidelity audio",
+    "file": "",
+    "vram_gb": 10.6,
+    "needs_gb": 10.6,
+    "download_gb": 13.0,
+}
+
 
 def acemusic_flash_installed() -> bool:
     """True when the `acemusic` executable and Flash model folders (lm + dit + decoder) exist."""
@@ -982,6 +993,15 @@ def acemusic_flash_installed() -> bool:
         for name in ("lm", "lm-int8", "lm-int4", "lm-fp8", "lm-mxfp8", "lm-mlx-4bit", "lm-mlx-8bit")
     )
     return has_lm and _nonempty(os.path.join(mdir, "dit")) and _nonempty(os.path.join(mdir, "decoder"))
+
+
+def acemusic_hybrid_installed() -> bool:
+    """True when ACE Music v1 Flash and at least one YuE2 acoustic renderer are on disk."""
+    if not acemusic_flash_installed():
+        return False
+    if sys.platform == "darwin":
+        return mlx_song_model_installed("8bit") or mlx_song_model_installed("4bit")
+    return full_song_model_installed() or os.path.isfile(os.path.join(MODELS_DIR, "checkpoints", INT8_FILE))
 
 
 def download_acemusic_flash(check_cancel=None) -> str:
@@ -1101,6 +1121,7 @@ def song_models() -> list[dict]:
             "vram_gb": 6.5 if small else 10.6, "needs_gb": 6.5 if small else 11.5,
         })
     models.append(dict(ACEMUSIC_FLASH_MODEL, installed=acemusic_flash_installed()))
+    models.append(dict(ACEMUSIC_HYBRID_MODEL, installed=acemusic_hybrid_installed()))
     models.append(dict(ACE15_MODEL, installed=ace15_installed()))   # last: experimental, YuE2 sounds better
     return models
 

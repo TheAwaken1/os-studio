@@ -122,6 +122,9 @@ def load(model_name: str, vae_name: str = "YuE2-Vae", device: str = "cuda",
     from ..compat.yue2_runtime import import_yue2
     yue2 = import_yue2(model_path)
 
+    from .yue2_patch import apply_yue2_hash_cache_patch
+    apply_yue2_hash_cache_patch()
+
     # standalone app only: materialize DTensor/meta weights so plain .to()
     # calls (nar offload / vae decode) don't segfault torch cu130 on Windows
     if device == "cuda":
@@ -330,3 +333,73 @@ def render_plan(pipe, plan_result, *, semantic_sampling=None, ode_steps=None,
         finally:
             pipe.vae_core_frames = original_core
         return semantic, latents, audio
+
+
+def render_codes(pipe, *, style: str, lyrics: str, codes, seed: int = 831001,
+                 cot: str = "off", abc: str | None = None, ode_steps: int | None = None,
+                 vae_decode: str = "tiled", vae_tile_frames: int | None = None,
+                 on_stage=None):
+    """Render external 25 Hz semantic audio codes (0..32767, e.g. from ACE Music v1 Flash)
+    through YuE2's NAR acoustic flow-matching + YuE2-Vae decoder, skipping AR generation."""
+    from yue2.pipeline import SemanticResult
+    from yue2.protocol import CODEC_SIZE
+
+    clean_codes = [int(c) for c in (codes or [])]
+    if not clean_codes or not all(0 <= c < CODEC_SIZE for c in clean_codes):
+        raise ValueError(f"YuE2 audio codes must be integers between 0 and {CODEC_SIZE - 1}.")
+    abc_text = (abc or "").strip() or None
+    use_cot = cot if (abc_text and cot in ("melody", "full")) else "off"
+
+    with pipeline_context(pipe) as pipe, runtime_flags():
+        _with_ode_steps(pipe, ode_steps)
+        orig_core = pipe.vae_core_frames
+        orig_status = pipe._status
+        orig_progress = pipe.progress
+        if vae_tile_frames:
+            pipe.vae_core_frames = int(vae_tile_frames)
+
+        if on_stage is not None:
+            import contextlib as _cl
+            pipe.progress = True
+
+            @_cl.contextmanager
+            def hooked_status(label, *, total=None, unit=None):
+                with orig_status(label, total=total, unit=unit) as stage:
+                    try:
+                        on_stage(label, 0, stage.total, stage.unit)
+                    except Exception:
+                        pass
+                    orig_update = stage.update
+
+                    def spy_update(completed, total=None):
+                        res = orig_update(completed, total=total)
+                        try:
+                            on_stage(label, stage.completed, stage.total, stage.unit)
+                        except Exception:
+                            pass
+                        return res
+
+                    stage.update = spy_update
+                    yield stage
+
+            pipe._status = hooked_status
+
+        try:
+            req = pipe._request(style=style, lyrics=lyrics, cot=use_cot, seed=int(seed), abc=abc_text)
+            plan_result = pipe.plan(request=req, cancelled=cancelled)
+            semantic = SemanticResult(plan=plan_result, tokens=clean_codes, timing={}, truncated=False)
+            latents = pipe.synthesize(semantic, cancelled=cancelled)
+            if cancelled():
+                raise InterruptedError("Cancelled before VAE decode")
+            try:
+                audio = pipe.decode(latents, full=vae_decode == "full")
+            except torch.OutOfMemoryError:
+                if vae_decode != "full":
+                    raise
+                torch.cuda.empty_cache()
+                audio = pipe.decode(latents, full=False)
+            return audio
+        finally:
+            pipe._status = orig_status
+            pipe.progress = orig_progress
+            pipe.vae_core_frames = orig_core

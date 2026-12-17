@@ -119,7 +119,9 @@ def resolve_song_model(model: str = "auto") -> str:
 _run_lock = threading.Lock()      # one GPU job at a time
 _cancel = threading.Event()
 _lyrics_model = None
-_lyrics_writer = None             # id of the writer currently on the GPU
+_lyrics_writer = None             # id of the writer currently on the GPU (or parked in RAM)
+_lyrics_parked = False            # True when _lyrics_model is kept in CPU RAM for fast restore
+_lyrics_quantized = False         # bitsandbytes models cannot safely .to("cpu") -> .to("cuda")
 _mlx_proc = None
 _mlx_proc_lock = threading.Lock()
 _lyrics_proc = None
@@ -349,11 +351,59 @@ def _flush():
 
 
 def _drop_lyrics_model():
-    global _lyrics_model, _lyrics_writer
+    global _lyrics_model, _lyrics_writer, _lyrics_parked, _lyrics_quantized
     if _lyrics_model is not None:
+        was_parked = _lyrics_parked
         _lyrics_model = _lyrics_writer = None
+        _lyrics_parked = _lyrics_quantized = False
         _flush()
-        print(f"[studio] released the lyrics model ({_free_gb():.1f} GiB free)", flush=True)
+        if not was_parked:
+            print(f"[studio] released the lyrics model ({_free_gb():.1f} GiB free)", flush=True)
+
+
+def _can_park_lyrics_model() -> bool:
+    """Park unquantized CUDA lyrics weights in system RAM when plenty of RAM is free,
+    avoiding slow disk reloads (~50s on HDD) between songs."""
+    if _lyrics_model is None or _lyrics_parked or _lyrics_quantized:
+        return False
+    if not _device.is_cuda():
+        return False
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        return (vm.total / 2**30) >= 24.0 and (vm.available / 2**30) >= 10.0
+    except Exception:
+        return False
+
+
+def _park_lyrics_model():
+    global _lyrics_parked
+    if _lyrics_model is None or _lyrics_parked:
+        return
+    if not _can_park_lyrics_model():
+        _drop_lyrics_model()
+        return
+    try:
+        _lyrics_model.to("cpu")
+        _lyrics_parked = True
+        _flush()
+        print(f"[studio] parked the lyrics model in RAM ({_free_gb():.1f} GiB VRAM free)", flush=True)
+    except Exception:
+        _drop_lyrics_model()
+
+
+def _wake_lyrics_model(writer: dict, rep):
+    """Restore a RAM-parked lyrics model back onto CUDA in ~1-2s instead of reloading from disk."""
+    global _lyrics_parked
+    rep.skip("download")
+    rep.start("load")
+    _make_room(writer["vram_gb"] + 1.0, keep="lyrics")
+    t0 = time.perf_counter()
+    dev = _device.device_type()
+    _lyrics_model.to(dev)
+    _lyrics_parked = False
+    print(f"[studio] restored lyrics writer '{writer['id']}' from RAM in {time.perf_counter() - t0:.1f}s "
+          f"({_device.allocated_gb():.1f} GiB)", flush=True)
 
 
 def _yue2_loaded() -> bool:
@@ -403,7 +453,7 @@ def _make_room(need_gb: float, keep: str):
     _flush()
     evictions = []
     if keep != "lyrics":
-        evictions.append(_drop_lyrics_model)
+        evictions.append(_park_lyrics_model)
     if keep != "cover":
         evictions.append(_drop_sheetsage)
     if keep != "voice":
@@ -440,9 +490,9 @@ def lyrics_writers() -> list[dict]:
 def _load_lyrics_model(writer: dict, rep):
     """Load one of library.LYRICS_WRITERS onto the GPU (downloading it first
     if this PC does not have it yet)."""
-    global _lyrics_model, _lyrics_writer
+    global _lyrics_model, _lyrics_writer, _lyrics_parked, _lyrics_quantized
     import torch
-    from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
+    from transformers import AutoTokenizer, Qwen3VLForConditionalGeneration
 
     dev = _device.device_type()
     use_quant = writer["bits"] != 16 and _device.bitsandbytes_available()
@@ -466,10 +516,15 @@ def _load_lyrics_model(writer: dict, rep):
     if not use_quant:
         # On Apple Silicon MPS, PyTorch's SDPA Metal kernel in bfloat16 can produce
         # NaN logits on longer prompts; eager attention keeps attention softmax in float32.
-        load_kwargs = {"dtype": torch.bfloat16}
+        load_kwargs = {"dtype": torch.bfloat16, "low_cpu_mem_usage": True}
         if dev == "mps":
             load_kwargs["attn_implementation"] = "eager"
         model = Qwen3VLForConditionalGeneration.from_pretrained(path, **load_kwargs)
+        # Drop the unused vision encoder (~830 MB in Qwen3-VL-4B) while weights are still
+        # memory-mapped so those pages are never read from disk or copied to GPU/RAM.
+        inner = getattr(model, "model", None)
+        if inner is not None and isinstance(getattr(inner, "visual", None), torch.nn.Module):
+            inner.visual = None
         model.to(dev)
     else:
         from transformers import BitsAndBytesConfig
@@ -480,10 +535,16 @@ def _load_lyrics_model(writer: dict, rep):
                                        bnb_4bit_use_double_quant=True,
                                        bnb_4bit_compute_dtype=torch.bfloat16)
         model = Qwen3VLForConditionalGeneration.from_pretrained(
-            path, quantization_config=quant, device_map={"": 0}, dtype=torch.bfloat16)
+            path, quantization_config=quant, device_map={"": 0}, dtype=torch.bfloat16,
+            low_cpu_mem_usage=True)
+        inner = getattr(model, "model", None)
+        if inner is not None and isinstance(getattr(inner, "visual", None), torch.nn.Module):
+            inner.visual = None
+            _flush()
     model.eval()
-    model.processor = AutoProcessor.from_pretrained(path)
+    model.processor = AutoTokenizer.from_pretrained(path)
     _lyrics_model, _lyrics_writer = model, writer["id"]
+    _lyrics_parked, _lyrics_quantized = False, bool(use_quant)
     print(f"[studio] lyrics writer '{writer['id']}' loaded on {dev} "
           f"({_device.allocated_gb():.1f} GiB)", flush=True)
 
@@ -735,6 +796,8 @@ def write_lyrics(idea: str, on_text=None, writer: str = "", structure=None, line
                 _drop_lyrics_model()                    # switching writers
             if _lyrics_model is None:
                 _load_lyrics_model(spec, rep)
+            elif globals().get("_lyrics_parked"):
+                _wake_lyrics_model(spec, rep)
             else:
                 rep.skip("download")
                 rep.skip("load")
@@ -769,11 +832,13 @@ def write_lyrics(idea: str, on_text=None, writer: str = "", structure=None, line
                 def __call__(self, input_ids, scores, **kwargs):
                     return _cancel.is_set()
 
+            gen_extra = {"cache_implementation": "static"} if run_dev.startswith("cuda") else {}
+            tok_for_stream = getattr(proc, "tokenizer", proc)
             with torch.inference_mode():
                 try:
                     out = model.generate(
-                        **inputs, **sampling,
-                        streamer=Live(proc.tokenizer, skip_prompt=True, skip_special_tokens=True),
+                        **inputs, **sampling, **gen_extra,
+                        streamer=Live(tok_for_stream, skip_prompt=True, skip_special_tokens=True),
                         stopping_criteria=StoppingCriteriaList([Stop()]))
                 except RuntimeError as gen_err:
                     low_err = str(gen_err).lower()
@@ -797,7 +862,7 @@ def write_lyrics(idea: str, on_text=None, writer: str = "", structure=None, line
                     inputs = proc(text=[prompt], return_tensors="pt").to(retry_dev)
                     out = model.generate(
                         **inputs, **sampling,
-                        streamer=Live(proc.tokenizer, skip_prompt=True, skip_special_tokens=True),
+                        streamer=Live(tok_for_stream, skip_prompt=True, skip_special_tokens=True),
                         stopping_criteria=StoppingCriteriaList([Stop()]))
             _check()
             text = proc.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
@@ -847,6 +912,8 @@ def write_style(idea: str, engine: str = "yue2", writer: str = "") -> dict:
                 _drop_lyrics_model()
             if _lyrics_model is None:
                 _load_lyrics_model(spec, rep)
+            elif globals().get("_lyrics_parked"):
+                _wake_lyrics_model(spec, rep)
             else:
                 rep.skip("download")
                 rep.skip("load")
@@ -868,9 +935,11 @@ def write_style(idea: str, engine: str = "yue2", writer: str = "") -> dict:
                 def __call__(self, input_ids, scores, **kwargs):
                     return _cancel.is_set()
 
+            gen_extra = {"cache_implementation": "static"} if run_dev.startswith("cuda") else {}
             with torch.inference_mode():
                 try:
                     out = model.generate(**inputs, **dict(LYRICS_SAMPLING, max_new_tokens=160),
+                                         **gen_extra,
                                          stopping_criteria=StoppingCriteriaList([Stop()]))
                 except RuntimeError as gen_err:
                     low_err = str(gen_err).lower()
@@ -951,8 +1020,12 @@ def native_load(checkpoint: str) -> dict:
 
 
 def native_generate(pipe: dict, style: str, lyrics: str, seed: int, max_seconds: float = 360.0,
-                    cot: str = "off", on_stage=None, score: str = ""):
-    """style + lyrics -> (AUDIO dict, abc score, info string) with a single-file checkpoint."""
+                    cot: str = "off", on_stage=None, score: str = "", audio_codes=None):
+    """style + lyrics -> (AUDIO dict, abc score, info string) with a single-file checkpoint.
+
+    When `audio_codes` (25 Hz semantic tokens in 0..32767, e.g. from ACE Music v1 Flash)
+    are supplied, AR generation is skipped and YuE2 renders the acoustic audio directly.
+    """
     import comfy.model_management as mm
     import comfy.sample
     import torch
@@ -960,16 +1033,21 @@ def native_generate(pipe: dict, style: str, lyrics: str, seed: int, max_seconds:
 
     clip, model, vae = pipe["clip"], pipe["model"], pipe["vae"]
     abc = (score or "").strip()                   # a cover follows a given score instead of planning one
-    if not abc and cot in ("melody", "full"):      # plan the melody first
+    if audio_codes is None and not abc and cot in ("melody", "full"):      # plan the melody first
         plan = clip.tokenize(style, lyrics=lyrics, cot=cot, seed=seed,
                              max_tokens=4096, penalty_window=100)
         abc = clip.decode(clip.generate(plan, max_length=4096, temperature=0.7, top_p=0.9,
                                         top_k=30, repetition_penalty=1.005, seed=seed))
         _check()
     mode = cot if abc.strip() else "off"
-    tokens = clip.tokenize(style, lyrics=lyrics, cot=mode, seed=seed, abc=abc,
-                           max_tokens=max(1, round(max_seconds * FRAMES_PER_SECOND)),
-                           temperature=1.0, top_p=0.95, top_k=100, repetition_penalty=1.2)
+    tok_kwargs = dict(
+        lyrics=lyrics, cot=mode, seed=seed, abc=abc,
+        max_tokens=max(1, round(max_seconds * FRAMES_PER_SECOND)),
+        temperature=1.0, top_p=0.95, top_k=100, repetition_penalty=1.2,
+    )
+    if audio_codes is not None:
+        tok_kwargs["audio_codes"] = [int(c) for c in audio_codes]
+    tokens = clip.tokenize(style, **tok_kwargs)
     positive = clip.encode_from_tokens_scheduled(tokens)
     meta = positive[0][1]
     frames = int(meta["yue2_frames"])
@@ -1096,6 +1174,45 @@ def ace15_generate(pipe: dict, style: str, lyrics: str, seed: int, seconds: floa
     return {"waveform": wave.float().cpu(), "sample_rate": int(rate)}, "", info
 
 
+def yue2_load_config() -> dict:
+    """Tune YuE2 loader memory budget & AR offloading for the detected GPU.
+
+    12-16 GB NVIDIA cards keep `offload_ar=True` (16 GiB budget) to prevent OOM
+    during NAR synthesis; 24 GB+ NVIDIA cards keep AR weights resident on GPU.
+    """
+    load_cfg = dict(YUE2_LOAD, device=_device.device_type())
+    if _device.is_mps():
+        load_cfg["memory_budget_gib"] = max(8, min(32, int(_device.total_gpu_gb())))
+    elif _device.is_cuda():
+        total_gb = float(_device.total_gpu_gb() or 0.0)
+        if total_gb >= 22.0:
+            load_cfg["memory_budget_gib"] = max(24, min(48, int(total_gb)))
+            load_cfg["offload_ar"] = False
+    return load_cfg
+
+
+def semantic_token_budget(profile_max: int, expected_tokens: float, *,
+                          instrumental: bool = False, score_seconds: float | None = None) -> int:
+    """Right-size YuE2's AR KV cache capacity with generous headroom.
+
+    On Windows (cuDNN masked SDPA), every decode step attends over the full
+    preallocated capacity. Trimming 9,000 slots down to a safe multiple of the
+    song's expected length speeds up AR decoding and lowers VRAM without
+    changing audio quality or risking premature truncation.
+    """
+    ceiling = int(profile_max)
+    if ceiling <= 4500 or instrumental:
+        return ceiling
+    if score_seconds is not None and score_seconds >= 15.0:
+        raw = (float(score_seconds) + 45.0) * 25.0
+        floor = 4500
+    else:
+        raw = float(expected_tokens) * 2.25
+        floor = 5120
+    aligned = ((int(round(raw)) + 255) // 256) * 256
+    return max(min(floor, ceiling), min(ceiling, aligned))
+
+
 # ------------------------------------------------------------------ song
 def _ensure_yue2(rep):
     from yue2_repo.nodes.yue2 import YuE2Loader
@@ -1103,10 +1220,7 @@ def _ensure_yue2(rep):
         rep.skip("load")
     else:
         rep.start("load")
-    load_cfg = dict(YUE2_LOAD, device=_device.device_type())
-    if _device.is_mps():
-        load_cfg["memory_budget_gib"] = max(8, min(32, int(_device.total_gpu_gb())))
-    (pipe,) = YuE2Loader().load(**load_cfg)
+    (pipe,) = YuE2Loader().load(**yue2_load_config())
     return pipe
 
 
@@ -1278,7 +1392,7 @@ def _clone_and_mix(audio: dict, voice: str, settings: dict, rep, stem_cache_key:
 
 def mlx_generate(variant: str, style: str, lyrics: str, seed: int, cot: str = "off",
                  score: str = "", sample: dict | None = None, on_stage=None,
-                 on_load=None, worker_script: str | None = None):
+                 on_load=None, worker_script: str | None = None, codec=None):
     """Run YuE2-3B natively on Apple Silicon MLX inside an isolated subprocess.
 
     Running in a child process guarantees 100% of Metal unified memory is reclaimed
@@ -1322,6 +1436,7 @@ def mlx_generate(variant: str, style: str, lyrics: str, seed: int, cot: str = "o
             "ram_gb": float(_device.system_ram_gb() or 24.0),
             "out_wav": out_wav,
             "out_json": out_json,
+            **({"codec": [int(c) for c in codec]} if codec is not None else {}),
         }
         with open(req_path, "w", encoding="utf-8") as fh:
             json.dump(req, fh, ensure_ascii=False)
@@ -1399,7 +1514,8 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
               voice: str = "", title: str = "", idea: str = "", memory: str = "auto",
               model: str = "auto", singer: str = "", instrumental: bool = False,
               score: str = "", cover: dict | None = None,
-              voice_settings: dict | None = None) -> dict:
+              voice_settings: dict | None = None,
+              fast_direct: bool = False) -> dict:
     """Lyrics -> finished song on disk. Returns the library entry."""
     global _reporter
     import folder_paths
@@ -1429,6 +1545,8 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
     kind = spec.get("kind", "native" if spec["file"] else "yue2")
     needs_gb = profile["needs_gb"] if kind == "yue2" else spec["needs_gb"]
     sample = dict(YUE2_SAMPLE, semantic_max_tokens=profile["max_tokens"])
+    if fast_direct and cot == "off":
+        sample["cfg_scale"] = 1.0
     seed = int(seed) if seed not in (None, "", 0, "0") else random.randint(1, 2**48)
     plan = [("prepare", "Getting ready" if instrumental else "Reading the lyrics", 1)]
     if not spec["installed"]:
@@ -1437,14 +1555,14 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
         size = spec.get("download_gb") or 4
         plan += [("download", f"Downloading the song model ({size:g} GB, once)", 120, 180)]
     plan += [("load", "Loading the song model", 40, 45)]
-    if kind in ("yue2", "native", "mlx", "acemusic"):
+    if kind in ("yue2", "native", "mlx", "acemusic", "acemusic_yue2"):
         plan += [("compose", "Composing the song", 25),
                  ("synth", "Synthesizing the sound", 30),
                  ("decode", "Rendering the audio", 10)]
     else:
         plan += [("compose", "Composing the song", 45),
                  ("decode", "Rendering the audio", 10)]
-    if instrumental and kind != "acemusic":
+    if instrumental and kind not in ("acemusic", "acemusic_yue2"):
         # YuE2 invents words and sings them even with blank lyrics (checked with Whisper),
         # so the vocals are taken out afterwards; the music-only track transcribes as silence.
         # ACE Music v1 Flash generates a native instrumental directly when lyrics are empty.
@@ -1484,12 +1602,12 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
 
                 # The song model gets the whole card, like in the workflow.
                 _make_room(99.0, keep="yue2")
-                if kind in ("mlx", "acemusic"):
+                if kind in ("mlx", "acemusic", "acemusic_yue2"):
                     if kind == "mlx":
                         _drop_acemusic()
                     _drop_yue2()
                     _drop_native()
-                    _drop_lyrics_model()
+                    _park_lyrics_model()
                     _drop_sheetsage()
                     _park_voice_models()
                     _flush()
@@ -1500,7 +1618,7 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                     _drop_acemusic()
                     _drop_native()
                 acemusic_warm = False
-                if kind == "acemusic":
+                if kind in ("acemusic", "acemusic_yue2"):
                     import acemusic_flash
                     acemusic_warm = acemusic_flash.is_service_running()
                 if not acemusic_warm and _free_gb() < needs_gb:
@@ -1515,8 +1633,8 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                         library.download_mlx_song_model(spec["variant"])
                         _check()
                     rep.start("load")
-                elif kind == "acemusic":
-                    if not spec["installed"]:
+                elif kind in ("acemusic", "acemusic_yue2"):
+                    if not library.acemusic_flash_installed():
                         rep.start("download")
                         library.download_acemusic_flash(check_cancel=_check)
                         _check()
@@ -1555,6 +1673,7 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                 sung_lines = [ln for ln in clean_lyrics.splitlines()
                               if ln.strip() and not re.match(r"^\s*(\d+x\s*)?\[.*\]\s*$", ln)]
                 expected_tokens = 6000.0 if instrumental else max(800.0, len(sung_lines) * 105.0)
+                score_sec_found = None
                 if score:
                     try:
                         from song_lrc.song_lrc_node import _parse_abc_structure
@@ -1562,10 +1681,15 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                         if parsed_spans:
                             score_sec = parsed_spans[-1][1]
                             if score_sec >= 15.0:
+                                score_sec_found = float(score_sec)
                                 expected_tokens = max(800.0, min(float(profile["max_tokens"]), score_sec * 25.0))
                     except Exception:
                         pass
                 expected_tokens = min(float(profile["max_tokens"]), expected_tokens)
+                sample["semantic_max_tokens"] = semantic_token_budget(
+                    profile["max_tokens"], expected_tokens,
+                    instrumental=bool(instrumental), score_seconds=score_sec_found,
+                )
                 planned_abc = [False]
                 last_log = [0.0]
 
@@ -1636,6 +1760,76 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                         on_stage=on_yue2_stage,
                         on_load=lambda: rep.start("load") if rep.current != "load" else None)
                     print(f"[YuE2-MLX] {info}", flush=True)
+                elif kind == "acemusic_yue2":
+                    import acemusic_flash
+                    import numpy as np
+                    from yue2_repo.models import yue2 as ym
+
+                    codes, abc_score, flash_meta = acemusic_flash.generate_codes(
+                        models_dir=library.MODELS_DIR,
+                        style=sung_style,
+                        lyrics=clean_lyrics,
+                        seed=seed,
+                        cot=cot,
+                        score=score,
+                        max_seconds=profile["max_minutes"] * 60.0,
+                        instrumental=bool(instrumental),
+                        on_stage=on_yue2_stage,
+                        on_load=lambda: (rep.start("load") if (not acemusic_warm and rep.current != "load") else None),
+                        check_cancel=_check,
+                    )
+                    _check()
+                    _flush()
+
+                    # Render Flash's 25 Hz semantic codes through this PC's YuE2 acoustic model.
+                    yue2_id = resolve_song_model("auto")
+                    yue2_spec = library.get_song_model(yue2_id)
+                    yue2_kind = yue2_spec.get("kind", "native" if yue2_spec["file"] else "yue2")
+                    t_yue2 = time.perf_counter()
+                    use_abc = (abc_score or score or "").strip()
+                    use_cot = cot if use_abc else "off"
+                    if yue2_kind == "mlx":
+                        if not yue2_spec["installed"]:
+                            library.download_mlx_song_model(yue2_spec["variant"])
+                            _check()
+                        (audio, _abc_unused, _yinfo) = mlx_generate(
+                            variant=yue2_spec["variant"], style=sung_style, lyrics=clean_lyrics,
+                            seed=seed, cot=use_cot, score=use_abc, sample=sample,
+                            on_stage=on_yue2_stage, codec=codes)
+                    elif yue2_kind == "native":
+                        if not yue2_spec["installed"]:
+                            library.download_int8_song_model()
+                            _check()
+                        npipe = native_load(yue2_spec["file"])
+                        (audio, _abc_unused, _yinfo) = native_generate(
+                            npipe, sung_style, clean_lyrics, seed=seed, cot=use_cot,
+                            score=use_abc, max_seconds=profile["max_minutes"] * 60.0,
+                            on_stage=lambda k: rep.start(k, bar=step_bar),
+                            audio_codes=codes)
+                    else:
+                        if not yue2_spec["installed"]:
+                            library.download_full_song_model()
+                            _check()
+                        (ypipe,) = __import__("yue2_repo.nodes.yue2", fromlist=["YuE2Loader"]).YuE2Loader().load(**yue2_load_config())
+                        yue2_np = ym.render_codes(
+                            ypipe, style=sung_style, lyrics=clean_lyrics, codes=codes,
+                            seed=seed, cot=use_cot, abc=use_abc or None,
+                            ode_steps=sample.get("ode_steps", 32), on_stage=on_yue2_stage)
+                        if yue2_np.ndim == 2 and yue2_np.shape[0] == 2 and yue2_np.shape[1] != 2:
+                            yue2_np = yue2_np.T
+                        yue2_np = np.asarray(yue2_np, dtype=np.float32)
+                        audio = {"waveform": torch.from_numpy(np.ascontiguousarray(yue2_np.T))[None], "sample_rate": 48000}
+                    yue2_s = round(time.perf_counter() - t_yue2, 1)
+                    dur = _seconds(audio)
+                    bpm = flash_meta.get("bpm")
+                    key = flash_meta.get("keyscale")
+                    extra = f" | {key} {bpm} BPM" if (key and bpm) else ""
+                    info = (
+                        f"ACE Music v1 Flash + YuE2 audio · {dur:.1f}s @{audio['sample_rate']}Hz"
+                        f" | seed={flash_meta.get('seed', seed)}{extra}"
+                        f" | flash={flash_meta.get('flash_seconds', 0)}s + yue2={yue2_s}s"
+                    )
+                    print(f"[ACE-Flash+YuE2] {info}", flush=True)
                 elif kind == "acemusic":
                     import acemusic_flash
                     (audio, abc_score, info) = acemusic_flash.generate(
@@ -1680,7 +1874,7 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                 lrc = None
                 original, final = audio, audio
                 parts = None                             # (vocals, music) when they get split apart
-                if instrumental and kind != "acemusic":
+                if instrumental and kind not in ("acemusic", "acemusic_yue2"):
                     from song_voice.song_voice_node import SongVoiceSplit
                     rep.start("split")
                     _make_room(3.0, keep="voice")
@@ -1733,6 +1927,7 @@ def make_song(lyrics: str, style: str, seed=None, cot: str = "off",
                     **({"voice_settings": vsettings} if vsettings else {}),
                     **({"separator": sep_info["separator"]} if sep_info else {}),
                     "memory": memory, "model": model,
+                    **({"fast_direct": True} if (fast_direct and cot == "off") else {}),
                     "cut_short": cut_short, "instrumental": bool(instrumental),
                     **({"cover": cover} if cover else {}),
                     "duration": round(_seconds(final), 2),

@@ -480,6 +480,136 @@ def start_service(models_dir: str, check_cancel=None) -> str:
     raise RuntimeError("ACE Music v1 Flash service timed out while loading models.")
 
 
+def extract_music_tokens(models_dir: str, session_id: str) -> list[int] | None:
+    """Read the 25 Hz semantic audio codes (0..32767) saved by a completed Flash session."""
+    import numpy as np
+
+    if not session_id:
+        return None
+    sess_dir = os.path.join(out_path(models_dir), "versions", session_id)
+    if not os.path.isdir(sess_dir):
+        return None
+    candidates: list[str] = []
+    try:
+        for name in os.listdir(sess_dir):
+            if name.endswith(".npz") and (name.startswith("compute-") or name == "state.npz"):
+                candidates.append(os.path.join(sess_dir, name))
+    except OSError:
+        return None
+    candidates.sort(key=os.path.getmtime, reverse=True)
+    for npz_path in candidates:
+        try:
+            with np.load(npz_path, allow_pickle=False) as z:
+                if "metadata" not in z:
+                    continue
+                meta = json.loads(str(z["metadata"]))
+        except Exception:
+            continue
+        state = meta.get("state") if isinstance(meta, dict) else None
+        raw = state.get("music_tokens") if isinstance(state, dict) else None
+        if isinstance(raw, list) and raw:
+            codes = [int(x) for x in raw]
+            if all(0 <= c < 32768 for c in codes):
+                return codes
+    return None
+
+
+def _run_session(
+    host: str,
+    style: str,
+    lyrics: str,
+    seed: int,
+    *,
+    cot: str = "off",
+    score: str = "",
+    max_seconds: float = 360.0,
+    instrumental: bool = False,
+    on_stage=None,
+    check_cancel=None,
+    report_audio_stages: bool = True,
+) -> tuple[str, int, str, dict]:
+    """Submit a Flash generation session, poll events until complete, and return
+    (session_id, used_seed, abc_final, plan_meta)."""
+    payload: dict = {
+        "caption": (style or "").strip(),
+        "lyrics": "" if instrumental else (lyrics or "").strip(),
+        "abc": False,
+        "music": True,
+        "seed": int(seed) % (2**31 - 1),
+        "max_duration": max(30, min(600, int(round(max_seconds)))),
+        "streaming": True,
+    }
+    if score and score.strip():
+        payload["score"] = score.strip()
+        payload["abc"] = True
+    elif cot in ("melody", "full"):
+        payload["abc"] = True
+
+    created = _http_json(f"{host}/api/sessions", body=payload, timeout=30.0)
+    session_id = str(created.get("id") or "")
+    if not session_id:
+        raise RuntimeError("ACE Music service did not return a session id.")
+    used_seed = int((created.get("options") or {}).get("seed", payload["seed"]))
+    print(f"[ACE-Flash] session {session_id[:10]} started (seed={used_seed}, abc={payload.get('abc', False)})", flush=True)
+
+    seen = 0
+    abc_final = ""
+    plan_meta: dict = {}
+    est_duration = float(min(max_seconds, 180.0))
+
+    while True:
+        if check_cancel:
+            try:
+                check_cancel()
+            except BaseException:
+                try:
+                    _http_json(f"{host}/api/sessions/{session_id}/stop", body={}, timeout=5.0)
+                except Exception:
+                    pass
+                raise
+        page = _http_json(f"{host}/api/sessions/{session_id}/events?since={seen}", timeout=15.0)
+        for ev in page.get("events") or []:
+            seq = int(ev.get("seq") or 0)
+            if seq > seen:
+                seen = seq
+            kind = ev.get("event")
+            if kind == "metadata" and isinstance(ev.get("metadata"), dict):
+                plan_meta = ev["metadata"]
+                if plan_meta.get("duration"):
+                    est_duration = max(15.0, float(plan_meta["duration"]))
+            elif kind == "abc_final" and ev.get("text"):
+                abc_final = str(ev["text"])
+            elif kind == "lm_progress" and on_stage:
+                stage = str(ev.get("stage") or "music")
+                tokens = int(ev.get("tokens") or 0)
+                if stage == "abc":
+                    on_stage("Planning score", tokens, 1800, "tokens")
+                else:
+                    on_stage("Generating song", tokens, int(est_duration * 25), "tokens")
+            elif report_audio_stages and kind == "dit" and on_stage:
+                end_f = int(ev.get("end") or 0)
+                on_stage("Synthesizing audio", end_f, max(end_f, int(est_duration * 25)), "frames")
+            elif report_audio_stages and kind in ("decoder", "audio") and on_stage:
+                if kind == "audio":
+                    sr_ev = float(ev.get("sample_rate") or 48000)
+                    sec_done = float(ev.get("end") or 0) / sr_ev
+                    on_stage("Decoding audio", int(round(sec_done)), max(1, int(round(est_duration))), "sec")
+                else:
+                    end_f = int(ev.get("end") or 0)
+                    on_stage("Decoding audio", end_f, max(end_f, int(est_duration * 25)), "frames")
+            elif kind == "error":
+                raise RuntimeError(f"ACE Music v1 Flash error: {ev.get('message') or 'unknown error'}")
+
+        last_status = str(page.get("status") or "")
+        if last_status == "complete":
+            break
+        if last_status in ("failed", "stopped"):
+            raise RuntimeError(f"ACE Music v1 Flash session ended with status '{last_status}'.")
+        time.sleep(0.5)
+
+    return session_id, used_seed, abc_final, plan_meta
+
+
 def generate(
     models_dir: str,
     style: str,
@@ -503,86 +633,12 @@ def generate(
     if on_load:
         on_load()
     host = start_service(models_dir, check_cancel=check_cancel)
-    session_id = None
     try:
-        payload: dict = {
-            "caption": (style or "").strip(),
-            "lyrics": "" if instrumental else (lyrics or "").strip(),
-            "abc": False,
-            "music": True,
-            "seed": int(seed) % (2**31 - 1),
-            "max_duration": max(30, min(600, int(round(max_seconds)))),
-            "streaming": True,
-        }
-        if score and score.strip():
-            payload["score"] = score.strip()
-            payload["abc"] = True
-        elif cot in ("melody", "full"):
-            payload["abc"] = True
-
-        created = _http_json(f"{host}/api/sessions", body=payload, timeout=30.0)
-        session_id = str(created.get("id") or "")
-        if not session_id:
-            raise RuntimeError("ACE Music service did not return a session id.")
-        used_seed = (created.get("options") or {}).get("seed", payload["seed"])
-        print(f"[ACE-Flash] session {session_id[:10]} started (seed={used_seed}, abc={payload.get('abc', False)})", flush=True)
-
-        seen = 0
-        abc_final = ""
-        plan_meta: dict = {}
-        est_duration = float(min(max_seconds, 180.0))
-        last_status = "running"
-
-        while True:
-            if check_cancel:
-                try:
-                    check_cancel()
-                except BaseException:
-                    try:
-                        _http_json(f"{host}/api/sessions/{session_id}/stop", body={}, timeout=5.0)
-                    except Exception:
-                        pass
-                    raise
-            page = _http_json(f"{host}/api/sessions/{session_id}/events?since={seen}", timeout=15.0)
-            for ev in page.get("events") or []:
-                seq = int(ev.get("seq") or 0)
-                if seq > seen:
-                    seen = seq
-                kind = ev.get("event")
-                if kind == "metadata" and isinstance(ev.get("metadata"), dict):
-                    plan_meta = ev["metadata"]
-                    if plan_meta.get("duration"):
-                        est_duration = max(15.0, float(plan_meta["duration"]))
-                elif kind == "abc_final" and ev.get("text"):
-                    abc_final = str(ev["text"])
-                elif kind == "lm_progress" and on_stage:
-                    stage = str(ev.get("stage") or "music")
-                    tokens = int(ev.get("tokens") or 0)
-                    if stage == "abc":
-                        on_stage("Planning score", tokens, 1800, "tokens")
-                    else:
-                        on_stage("Generating song", tokens, int(est_duration * 25), "tokens")
-                elif kind == "dit" and on_stage:
-                    end_f = int(ev.get("end") or 0)
-                    on_stage("Synthesizing audio", end_f, max(end_f, int(est_duration * 25)), "frames")
-                elif kind in ("decoder", "audio") and on_stage:
-                    if kind == "audio":
-                        sr_ev = float(ev.get("sample_rate") or 48000)
-                        sec_done = float(ev.get("end") or 0) / sr_ev
-                        on_stage("Decoding audio", int(round(sec_done)), max(1, int(round(est_duration))), "sec")
-                    else:
-                        end_f = int(ev.get("end") or 0)
-                        on_stage("Decoding audio", end_f, max(end_f, int(est_duration * 25)), "frames")
-                elif kind == "error":
-                    raise RuntimeError(f"ACE Music v1 Flash error: {ev.get('message') or 'unknown error'}")
-
-            last_status = str(page.get("status") or "")
-            if last_status == "complete":
-                break
-            if last_status in ("failed", "stopped"):
-                raise RuntimeError(f"ACE Music v1 Flash session ended with status '{last_status}'.")
-            time.sleep(0.5)
-
+        session_id, used_seed, abc_final, plan_meta = _run_session(
+            host, style, lyrics, seed,
+            cot=cot, score=score, max_seconds=max_seconds, instrumental=instrumental,
+            on_stage=on_stage, check_cancel=check_cancel, report_audio_stages=True,
+        )
         if check_cancel:
             check_cancel()
         with urllib.request.urlopen(f"{host}/api/sessions/{session_id}/flac", timeout=60.0) as resp:
@@ -598,6 +654,57 @@ def generate(
     finally:
         if release_after:
             stop_service()
+
+
+def generate_codes(
+    models_dir: str,
+    style: str,
+    lyrics: str,
+    seed: int,
+    cot: str = "off",
+    score: str = "",
+    max_seconds: float = 360.0,
+    instrumental: bool = False,
+    on_stage=None,
+    on_load=None,
+    check_cancel=None,
+) -> tuple[list[int], str, dict]:
+    """Generate 25 Hz semantic audio codes (0..32767) with ACE Music v1 Flash, then
+    stop the service so YuE2 can render the acoustic audio with 100% of VRAM free."""
+    started = time.time()
+    if on_load:
+        on_load()
+    host = start_service(models_dir, check_cancel=check_cancel)
+    session_id = ""
+    try:
+        session_id, used_seed, abc_final, plan_meta = _run_session(
+            host, style, lyrics, seed,
+            cot=cot, score=score, max_seconds=max_seconds, instrumental=instrumental,
+            on_stage=on_stage, check_cancel=check_cancel, report_audio_stages=False,
+        )
+        codes = None
+        for _ in range(6):
+            codes = extract_music_tokens(models_dir, session_id)
+            if codes:
+                break
+            time.sleep(0.35)
+    finally:
+        stop_service()
+    if not codes and session_id:
+        codes = extract_music_tokens(models_dir, session_id)
+    if not codes:
+        raise RuntimeError(
+            "ACE Music v1 Flash finished, but its semantic audio codes were not found on disk."
+        )
+    meta = {
+        "session_id": session_id,
+        "seed": used_seed,
+        "bpm": plan_meta.get("bpm"),
+        "keyscale": plan_meta.get("keyscale"),
+        "flash_seconds": round(time.time() - started, 1),
+        "tokens": len(codes),
+    }
+    return codes, abc_final, meta
 
 
 atexit.register(stop_service)

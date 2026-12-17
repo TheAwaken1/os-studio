@@ -180,40 +180,48 @@ def run_job(req: dict) -> dict:
             abc_text = tokenizer.decode(abc_ids)
             _clear_mlx_cache(mx)
 
-    # Stage 2: Semantic AR codec tokens
+    # Stage 2: Semantic AR codec tokens (or reuse external 0..32767 codes, e.g. ACE Music Flash hybrid)
     prefix = mlx_gen.token_prefix(tokenizer, style, lyrics, cot, abc_ids)
-    negative = mlx_gen.negative_prefix(tokenizer, cot, abc_ids) if cfg_scale != 1.0 else None
-    emit_progress("Generating song", 0, sem_sampling.max_tokens, "tokens")
-    sem_count = [0]
-    sem_t0 = time.perf_counter()
+    supplied_codec = req.get("codec")
+    if supplied_codec is not None:
+        codec = [int(c) for c in supplied_codec]
+        if not codec or not all(0 <= c < 32768 for c in codec):
+            raise ValueError("Supplied codec tokens must be integers in 0..32767.")
+        sem_truncated = False
+        print(f"[YuE2-MLX] rendering {len(codec)} external audio codes", flush=True)
+    else:
+        negative = mlx_gen.negative_prefix(tokenizer, cot, abc_ids) if cfg_scale != 1.0 else None
+        emit_progress("Generating song", 0, sem_sampling.max_tokens, "tokens")
+        sem_count = [0]
+        sem_t0 = time.perf_counter()
 
-    def on_sem(_phase, _tok):
-        sem_count[0] += 1
-        if sem_count[0] % 25 == 0:
-            emit_progress("Generating song", sem_count[0], sem_sampling.max_tokens, "tokens")
+        def on_sem(_phase, _tok):
+            sem_count[0] += 1
+            if sem_count[0] % 25 == 0:
+                emit_progress("Generating song", sem_count[0], sem_sampling.max_tokens, "tokens")
 
-    ids, sem_truncated = mlx_gen.generate_tokens(
-        model,
-        prefix,
-        sem_sampling,
-        mlx_seed,
-        "semantic",
-        negative,
-        cfg_scale,
-        legacy_off=(cot == "off"),
-        on_token=on_sem,
-    )
-    sem_elapsed = max(0.01, time.perf_counter() - sem_t0)
-    emit_progress("Generating song", len(ids), sem_sampling.max_tokens, "tokens")
-    print(
-        f"[YuE2-MLX] semantic {len(ids)} tokens in {sem_elapsed:.1f}s "
-        f"({len(ids) / sem_elapsed:.1f} tok/s, truncated={sem_truncated})",
-        flush=True,
-    )
-    codec = [t - mlx_gen.CODEC_OFFSET for t in ids]
-    if not codec:
-        raise RuntimeError("YuE2 MLX semantic stage produced no codec tokens.")
-    _clear_mlx_cache(mx)
+        ids, sem_truncated = mlx_gen.generate_tokens(
+            model,
+            prefix,
+            sem_sampling,
+            mlx_seed,
+            "semantic",
+            negative,
+            cfg_scale,
+            legacy_off=(cot == "off"),
+            on_token=on_sem,
+        )
+        sem_elapsed = max(0.01, time.perf_counter() - sem_t0)
+        emit_progress("Generating song", len(ids), sem_sampling.max_tokens, "tokens")
+        print(
+            f"[YuE2-MLX] semantic {len(ids)} tokens in {sem_elapsed:.1f}s "
+            f"({len(ids) / sem_elapsed:.1f} tok/s, truncated={sem_truncated})",
+            flush=True,
+        )
+        codec = [t - mlx_gen.CODEC_OFFSET for t in ids]
+        if not codec:
+            raise RuntimeError("YuE2 MLX semantic stage produced no codec tokens.")
+        _clear_mlx_cache(mx)
 
     # Stage 3: NAR midpoint flow matching
     emit_progress("Synthesizing audio", 0, ode_steps, "steps")

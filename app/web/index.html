@@ -367,8 +367,14 @@
                 <option value="low">Low · songs up to 3 min</option>
               </select>
             </label>
+            <label>Direct speed (YuE2)
+              <select id="speedMode">
+                <option value="standard">Standard · CFG 1.01 (default)</option>
+                <option value="fast">Fast · CFG 1.0 (~15% faster, less VRAM)</option>
+              </select>
+            </label>
           </div>
-          <p class="hint options-hint">Low memory saves about 1 GB of graphics memory by capping how long a song can get. Auto picks it on cards under 14 GB.</p>
+          <p class="hint options-hint">Low memory saves about 1 GB of graphics memory by capping how long a song can get. Auto picks it on cards under 14 GB. Fast direct speed uses single-pass CFG 1.0 when Melody planning is off.</p>
         </details>
 
         <div class="action" id="action">

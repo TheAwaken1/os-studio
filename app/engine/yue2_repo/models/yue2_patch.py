@@ -15,6 +15,10 @@
 from __future__ import annotations
 
 import contextlib
+import copy
+import json
+import os
+from pathlib import Path
 
 import torch
 
@@ -256,3 +260,107 @@ def yue2_runtime_flags():
          torch.backends.cudnn.allow_tf32,
          torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction) = saved[:5]
         torch.set_float32_matmul_precision(saved[5])
+
+
+# ---------------------------------------------------------------------------
+# Weight SHA-256 cache: yue2_infer hashes all ~7.8 GB of safetensors on every
+# YuE2Pipeline construction (~45s on Windows). Cache the verified identity
+# keyed by (filename, size, mtime_ns) so unchanged weights load in <1s while
+# any modified/replaced weight file automatically triggers full re-hashing.
+# ---------------------------------------------------------------------------
+
+_HASH_CACHE_FILE = ".yue2_hash_cache.json"
+_HASH_MEM_CACHE: dict[str, dict] = {}
+
+
+def _dir_stat_fingerprint(path: Path) -> dict[str, list[int]]:
+    fp: dict[str, list[int]] = {}
+    for file in sorted(path.glob("*.safetensors")):
+        st = file.stat()
+        fp[file.name] = [int(st.st_size), int(st.st_mtime_ns)]
+    for extra in ("config.json", "weights_manifest.json"):
+        p = path / extra
+        if p.is_file():
+            st = p.stat()
+            fp[extra] = [int(st.st_size), int(st.st_mtime_ns)]
+    return fp
+
+
+def _read_hash_cache(path: Path) -> dict | None:
+    key = str(path.resolve())
+    mem = _HASH_MEM_CACHE.get(key)
+    if mem is not None:
+        return mem
+    cache_path = path / _HASH_CACHE_FILE
+    if not cache_path.is_file():
+        return None
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("version") == 1:
+            _HASH_MEM_CACHE[key] = data
+            return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _write_hash_cache(path: Path, entry: dict) -> None:
+    key = str(path.resolve())
+    _HASH_MEM_CACHE[key] = entry
+    cache_path = path / _HASH_CACHE_FILE
+    tmp = path / f"{_HASH_CACHE_FILE}.{os.getpid()}.tmp"
+    try:
+        tmp.write_text(json.dumps(entry, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, cache_path)
+    except OSError:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def apply_yue2_hash_cache_patch() -> bool:
+    """Wrap `yue2.storage.model_identity` with a (size, mtime) verified-hash cache (idempotent)."""
+    try:
+        import yue2.storage as storage_mod
+        import yue2.pipeline as pipeline_mod
+    except ImportError:
+        return False
+    if getattr(storage_mod, "_os_studio_hash_cache_patch", False):
+        return True
+
+    orig_model_identity = storage_mod.model_identity
+
+    def cached_model_identity(path, verify=True):
+        p = Path(path)
+        try:
+            fp = _dir_stat_fingerprint(p)
+        except OSError:
+            return orig_model_identity(path, verify=verify)
+        if fp:
+            cached = _read_hash_cache(p)
+            if (cached is not None
+                    and cached.get("stat") == fp
+                    and (not verify or cached.get("verified") is True)
+                    and isinstance(cached.get("identity"), dict)):
+                return copy.deepcopy(cached["identity"])
+        result = orig_model_identity(path, verify=verify)
+        if fp and isinstance(result, dict):
+            _write_hash_cache(p, {
+                "version": 1,
+                "verified": bool(verify),
+                "stat": fp,
+                "identity": result,
+            })
+        return result
+
+    storage_mod.model_identity = cached_model_identity
+    pipeline_mod.model_identity = cached_model_identity
+    try:
+        import yue2.fast as fast_mod
+        fast_mod.model_identity = cached_model_identity
+    except ImportError:
+        pass
+    storage_mod._os_studio_hash_cache_patch = True
+    return True

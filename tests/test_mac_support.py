@@ -174,7 +174,7 @@ class MacSupportTests(unittest.TestCase):
              mock.patch.object(library, "writer_installed", return_value=True), \
              mock.patch.object(service, "_make_room"), \
              mock.patch("transformers.Qwen3VLForConditionalGeneration.from_pretrained", return_value=fake_model) as fp, \
-             mock.patch("transformers.AutoProcessor.from_pretrained", return_value=mock.MagicMock()):
+             mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=mock.MagicMock()):
             service._load_lyrics_model(writer, fake_rep)
             self.assertEqual(fp.call_args.kwargs.get("attn_implementation"), "eager")
 

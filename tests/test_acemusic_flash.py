@@ -258,6 +258,70 @@ class AceMusicFlashTests(unittest.TestCase):
         self.assertIs(seen_payloads[0]["music"], True)
         self.assertEqual(stopped, [])
 
+    def test_song_models_includes_acemusic_hybrid_and_auto_skips_it(self):
+        models = library.song_models()
+        ids = [m["id"] for m in models]
+        self.assertIn("acemusic-flash-yue2", ids)
+        spec = library.get_song_model("acemusic-flash-yue2")
+        self.assertEqual(spec["kind"], "acemusic_yue2")
+        self.assertNotEqual(library.pick_song_model(24.0), "acemusic-flash-yue2")
+        self.assertNotEqual(library.pick_mac_song_model(32.0), "acemusic-flash-yue2")
+
+    def test_extract_music_tokens_and_generate_codes_releases_service(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sess_id = "deadbeef1234567890"
+            sess_dir = Path(acemusic_flash.out_path(tmp)) / "versions" / sess_id
+            sess_dir.mkdir(parents=True, exist_ok=True)
+            meta = {"state": {"music_tokens": [47, 1024, 32745]}}
+            np.savez(sess_dir / "compute-test.npz", metadata=np.array(json.dumps(meta)))
+
+            self.assertEqual(acemusic_flash.extract_music_tokens(tmp, sess_id), [47, 1024, 32745])
+
+            stopped = []
+
+            def fake_http_json(url, body=None, timeout=30.0):
+                if url.endswith("/api/sessions") and body is not None:
+                    return {"id": sess_id, "status": "running", "options": {"seed": body["seed"]}}
+                if "/events" in url:
+                    return {
+                        "status": "complete",
+                        "events": [
+                            {"seq": 1, "event": "metadata", "metadata": {"bpm": 96, "keyscale": "C minor", "duration": 110}},
+                            {"seq": 2, "event": "lm_progress", "stage": "music", "tokens": 3},
+                        ],
+                    }
+                raise AssertionError(f"unexpected url: {url}")
+
+            with patch.object(acemusic_flash, "start_service", return_value="http://127.0.0.1:23771"), \
+                 patch.object(acemusic_flash, "stop_service", side_effect=lambda: stopped.append(True)), \
+                 patch.object(acemusic_flash, "_http_json", side_effect=fake_http_json):
+                codes, abc, fmeta = acemusic_flash.generate_codes(
+                    models_dir=tmp,
+                    style="English, rap, 96 BPM",
+                    lyrics="[verse]\nTest",
+                    seed=99,
+                )
+
+            self.assertEqual(codes, [47, 1024, 32745])
+            self.assertEqual(abc, "")
+            self.assertEqual(fmeta["bpm"], 96)
+            self.assertEqual(fmeta["tokens"], 3)
+            self.assertEqual(stopped, [True])
+
+    def test_comfy_yue2_tokenizer_accepts_external_audio_codes(self):
+        from comfy.text_encoders import yue2 as comfy_yue2
+
+        class FakeTok:
+            def encode(self, _text):
+                return type("Enc", (), {"ids": [1, 2]})()
+
+        tok = comfy_yue2.YuE2Tokenizer.__new__(comfy_yue2.YuE2Tokenizer)
+        tok.tokenizer = FakeTok()
+        out = tok.tokenize_with_weights("rock", lyrics="[verse]\nhi", cot="off", audio_codes=[0, 42, 32767])
+        self.assertEqual(out["semantic"], [comfy_yue2.CODEC_OFFSET, comfy_yue2.CODEC_OFFSET + 42, comfy_yue2.CODEC_OFFSET + 32767])
+        with self.assertRaises(ValueError):
+            tok.tokenize_with_weights("rock", lyrics="[verse]\nhi", cot="off", audio_codes=[32768])
+
 
 if __name__ == "__main__":
     unittest.main()

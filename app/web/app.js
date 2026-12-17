@@ -112,7 +112,7 @@
   };
 
   /* ------------------------------------------------------------ draft (autosave) */
-  const FIELDS = ["idea", "lyrics", "style", "title", "seed", "cot", "memory", "targetLength", "lengthMinutes", "lengthSeconds"];
+  const FIELDS = ["idea", "lyrics", "style", "title", "seed", "cot", "memory", "speedMode", "targetLength", "lengthMinutes", "lengthSeconds"];
   function saveDraft() {
     const draft = { voice: state.voice || "", singer: state.singer || "", singerOwn: Boolean(state.singerOwn),
                     singerCustom: $("singerCustom").value, ownStyle: state.ownStyle || "", styleOwn: Boolean(state.styleOwn),
@@ -129,6 +129,7 @@
     try { draft = JSON.parse(localStorage.getItem("yss.draft") || "{}"); } catch (_) { /* fresh */ }
     FIELDS.forEach((f) => { if (draft[f] != null && draft[f] !== "") $(f).value = draft[f]; });
     if (!["auto", "60", "120", "180", "custom"].includes($("targetLength").value)) $("targetLength").value = "auto";
+    if (!["standard", "fast"].includes($("speedMode").value)) $("speedMode").value = "standard";
     state.voice = draft.voice || "";
     state.instrumental = Boolean(draft.instrumental);
     state.cover = draft.cover && draft.cover.id ? draft.cover : null;
@@ -162,7 +163,8 @@
       if (draft.done) localStorage.removeItem("yss.lastDraft");            // that song got made
       else if (typed) localStorage.setItem("yss.lastDraft", JSON.stringify(draft));
       localStorage.setItem("yss.draft", JSON.stringify({
-        writer: draft.writer || "", songModel: draft.songModel || "auto", memory: draft.memory || "auto" }));
+        writer: draft.writer || "", songModel: draft.songModel || "auto",
+        memory: draft.memory || "auto", speedMode: draft.speedMode || "standard" }));
     } catch (_) { /* no storage: every start is fresh anyway */ }
   }
 
@@ -1080,6 +1082,7 @@
       title: $("title").value.trim() || (instrumental      // "late night rain" -> "Late Night Rain"
         ? brief($("idea").value, 60).replace(/…$/, "").replace(/(^|\s)(\S)/g, (m, sp, c) => sp + c.toUpperCase()) : ""),
       memory: $("memory").value || "auto", model: state.songModel || "auto", instrumental,
+      fast_direct: $("speedMode").value === "fast",
       cover_id: state.cover ? state.cover.id : "", cover_follow: state.cover ? state.cover.follow || "melody" : "melody",
     };
     if (!instrumental && state.voice && state.voiceEngine === "yingmusic") {
@@ -2449,6 +2452,8 @@
         "and the song length comes from your lyrics." + (download ? " " + download : "")
       : picked && picked.kind === "acemusic"
         ? "ACE Music v1 Flash: fast 48 kHz local music model (Looped Transformer + 2B DiT) supporting ABC melody planning, covers, and native instrumentals. Runs in its own isolated environment on NVIDIA (8 GB+) and Apple Silicon (MLX)." + (download ? " " + download : "")
+      : picked && picked.kind === "acemusic_yue2"
+        ? "Hybrid: ACE Music v1 Flash composes the song, then YuE2 renders the 48 kHz audio for cleaner fidelity. Frees VRAM between stages (adds ~25–35 s once YuE2 is warm)." + (download ? " " + download : "")
         : download;
   }
 

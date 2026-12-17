@@ -307,6 +307,7 @@ class SongBody(BaseModel):
     cover_id: str = ""              # follow the melody of an analysed song (POST /api/covers)
     cover_follow: str = "melody"    # "melody" or "full" (melody + chords)
     voice_settings: dict | None = None
+    fast_direct: bool = False       # opt-in CFG 1.0 single-branch AR when cot == "off"
 
 
 class RecloneBody(BaseModel):
@@ -574,7 +575,7 @@ def api_song(body: SongBody):
             picked = library.get_song_model(body.model)
         except ValueError:
             raise HTTPException(400, "Unknown song model.") from None
-        if not picked["installed"] and picked["id"] not in ("full", "acemusic-flash", "ace15-xl", library.INT8_FILE):
+        if not picked["installed"] and picked["id"] not in ("full", "acemusic-flash", "acemusic-flash-yue2", "ace15-xl", library.INT8_FILE):
             raise HTTPException(400, f"The song model '{picked['name']}' is not installed on this PC.")
 
     score, cover = "", None
@@ -602,7 +603,8 @@ def api_song(body: SongBody):
             lyrics=body.lyrics, style=body.style.strip(), seed=body.seed, cot=body.cot,
             voice=body.voice, title=body.title, idea=body.idea, memory=body.memory,
             model=body.model, singer=body.singer, instrumental=body.instrumental,
-            score=score, cover=cover, voice_settings=vsettings)}
+            score=score, cover=cover, voice_settings=vsettings,
+            fast_direct=body.fast_direct)}
 
     return _start("song", run)
 
