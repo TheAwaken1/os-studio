@@ -70,14 +70,14 @@ class AceMusicFlashTests(unittest.TestCase):
             bin_path.write_bytes(b"old-bin")
 
             # Up-to-date binary is reused without downloading.
-            with patch.object(acemusic_flash, "binary_version", return_value=(0, 3, 0)), \
+            with patch.object(acemusic_flash, "binary_version", return_value=(0, 4, 0)), \
                  patch.object(acemusic_flash, "_download_file") as dl:
                 got = acemusic_flash.install_binary(tmp)
                 self.assertEqual(got, str(bin_path))
                 dl.assert_not_called()
 
             # Outdated binary falls back cleanly when offline.
-            with patch.object(acemusic_flash, "binary_version", return_value=(0, 1, 0)), \
+            with patch.object(acemusic_flash, "binary_version", return_value=(0, 3, 0)), \
                  patch.object(acemusic_flash, "stop_service"), \
                  patch.object(acemusic_flash, "_download_file", side_effect=urllib.error.URLError("offline")):
                 got = acemusic_flash.install_binary(tmp)
@@ -88,7 +88,7 @@ class AceMusicFlashTests(unittest.TestCase):
             exe_name = bin_path.name
             zbuf = io.BytesIO()
             with zipfile.ZipFile(zbuf, "w") as zf:
-                zf.writestr(exe_name, b"new-bin-030")
+                zf.writestr(exe_name, b"new-bin-040")
             archive_bytes = zbuf.getvalue()
             sha_text = hashlib.sha256(archive_bytes).hexdigest() + "  acemusic-windows-amd64.zip\n"
 
@@ -96,12 +96,12 @@ class AceMusicFlashTests(unittest.TestCase):
                 Path(dest).write_bytes(sha_text.encode("utf-8") if url.endswith(".sha256") else archive_bytes)
 
             with patch.object(acemusic_flash, "_release_asset_name", return_value="acemusic-windows-amd64.zip"), \
-                 patch.object(acemusic_flash, "binary_version", side_effect=[(0, 1, 0), (0, 3, 0)]), \
+                 patch.object(acemusic_flash, "binary_version", side_effect=[(0, 3, 0), (0, 4, 0)]), \
                  patch.object(acemusic_flash, "stop_service") as stop_mock, \
                  patch.object(acemusic_flash, "_download_file", side_effect=fake_download):
                 got = acemusic_flash.install_binary(tmp)
                 self.assertEqual(got, str(bin_path))
-                self.assertEqual(bin_path.read_bytes(), b"new-bin-030")
+                self.assertEqual(bin_path.read_bytes(), b"new-bin-040")
                 stop_mock.assert_called_once()
 
     def test_ensure_installed_reruns_setup_on_version_change_and_pins_model_flash(self):
@@ -117,13 +117,13 @@ class AceMusicFlashTests(unittest.TestCase):
                 return ""
 
             with patch.object(acemusic_flash, "install_binary", return_value=fake_bin), \
-                 patch.object(acemusic_flash, "binary_version", return_value=(0, 3, 0)), \
+                 patch.object(acemusic_flash, "binary_version", return_value=(0, 4, 0)), \
                  patch.object(acemusic_flash, "_run_cli", side_effect=fake_run):
                 acemusic_flash.ensure_installed(tmp)
 
             self.assertEqual(ran[0], [fake_bin, "setup", "--model", "flash"])
             self.assertEqual(ran[1][:4], [fake_bin, "download", "--model", "flash"])
-            self.assertEqual((root / ".setup_ok").read_text(encoding="utf-8").strip(), "ok:0.3.0")
+            self.assertEqual((root / ".setup_ok").read_text(encoding="utf-8").strip(), "ok:0.4.0")
 
             # Second run with same version skips setup.
             ran.clear()
@@ -132,7 +132,7 @@ class AceMusicFlashTests(unittest.TestCase):
                 p.mkdir(parents=True, exist_ok=True)
                 (p / "config.json").write_text("{}", encoding="utf-8")
             with patch.object(acemusic_flash, "install_binary", return_value=fake_bin), \
-                 patch.object(acemusic_flash, "binary_version", return_value=(0, 3, 0)), \
+                 patch.object(acemusic_flash, "binary_version", return_value=(0, 4, 0)), \
                  patch.object(acemusic_flash, "_run_cli", side_effect=fake_run):
                 acemusic_flash.ensure_installed(tmp)
             self.assertEqual(ran, [])

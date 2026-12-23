@@ -35,7 +35,7 @@ import urllib.request
 import zipfile
 
 RELEASE_BASE = "https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download"
-MIN_VERSION = (0, 3, 0)
+MIN_VERSION = (0, 4, 0)
 LM_DIRS = ("lm", "lm-int8", "lm-int4", "lm-fp8", "lm-mxfp8", "lm-mlx-4bit", "lm-mlx-8bit")
 _VERSION_RE = re.compile(r"\b(\d+)\.(\d+)\.(\d+)\b")
 _LOCK = threading.Lock()
