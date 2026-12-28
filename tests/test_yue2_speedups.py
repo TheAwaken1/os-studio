@@ -206,6 +206,64 @@ class Yue2SpeedupsTests(unittest.TestCase):
         finally:
             service._drop_lyrics_model()
 
+    def test_lyrics_and_style_avoid_static_cache_cudagraph_tls_crash_across_threads(self):
+        """Regression test: transformers' cache_implementation='static' auto-enables
+        Inductor CUDA Graph Trees, which crashes with AssertionError when a subsequent
+        job runs on a new worker thread (different TLS)."""
+        import threading
+        import torch
+
+        seen_kwargs = []
+
+        class FakeInputs(dict):
+            def to(self, _dev):
+                return self
+
+        class FakeProc:
+            def apply_chat_template(self, _chat, tokenize=False, add_generation_prompt=True):
+                return "prompt"
+
+            def __call__(self, text=None, return_tensors=None):
+                return FakeInputs({"input_ids": torch.tensor([[1, 2, 3]])})
+
+            def decode(self, _ids, skip_special_tokens=True):
+                return "Name: Late Night\nStyle: English, dreamy R&B, soft female vocals, 92 BPM"
+
+        class FakeModel:
+            device = "cuda:0"
+            processor = FakeProc()
+
+            def generate(self, **kwargs):
+                seen_kwargs.append(dict(kwargs))
+                return torch.tensor([[1, 2, 3, 4, 5]])
+
+        errors = []
+        try:
+            service._lyrics_model = FakeModel()
+            service._lyrics_writer = "qwen4b"
+            service._lyrics_parked = False
+
+            def run_in_thread(fn):
+                def target():
+                    try:
+                        fn()
+                    except BaseException as exc:
+                        errors.append(exc)
+                t = threading.Thread(target=target)
+                t.start()
+                t.join()
+
+            with patch.object(service, "_use_mac_lyrics_worker", return_value=False):
+                run_in_thread(lambda: service.write_lyrics("a song about rain", writer="qwen4b"))
+                run_in_thread(lambda: service.write_style("dreamy late-night R&B", engine="yue2", writer="qwen4b"))
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(seen_kwargs), 2)
+            for kw in seen_kwargs:
+                self.assertNotEqual(kw.get("cache_implementation"), "static")
+        finally:
+            service._drop_lyrics_model()
+
 
 if __name__ == "__main__":
     unittest.main()

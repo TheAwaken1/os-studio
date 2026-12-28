@@ -832,12 +832,15 @@ def write_lyrics(idea: str, on_text=None, writer: str = "", structure=None, line
                 def __call__(self, input_ids, scores, **kwargs):
                     return _cancel.is_set()
 
-            gen_extra = {"cache_implementation": "static"} if run_dev.startswith("cuda") else {}
+            # Do not pass cache_implementation="static" here: transformers 4.57 auto-enables
+            # torch.compile(mode="reduce-overhead") / CUDA Graph Trees, which stalls ~35-40s
+            # on first compile and crashes with AssertionError in cudagraph_trees.get_obj
+            # when a later lyrics/style job runs on a new worker thread.
             tok_for_stream = getattr(proc, "tokenizer", proc)
             with torch.inference_mode():
                 try:
                     out = model.generate(
-                        **inputs, **sampling, **gen_extra,
+                        **inputs, **sampling,
                         streamer=Live(tok_for_stream, skip_prompt=True, skip_special_tokens=True),
                         stopping_criteria=StoppingCriteriaList([Stop()]))
                 except RuntimeError as gen_err:
@@ -935,11 +938,11 @@ def write_style(idea: str, engine: str = "yue2", writer: str = "") -> dict:
                 def __call__(self, input_ids, scores, **kwargs):
                     return _cancel.is_set()
 
-            gen_extra = {"cache_implementation": "static"} if run_dev.startswith("cuda") else {}
+            # Keep default DynamicCache (avoid transformers' auto-compile CUDA Graph Trees
+            # crash across per-job worker threads).
             with torch.inference_mode():
                 try:
                     out = model.generate(**inputs, **dict(LYRICS_SAMPLING, max_new_tokens=160),
-                                         **gen_extra,
                                          stopping_criteria=StoppingCriteriaList([Stop()]))
                 except RuntimeError as gen_err:
                     low_err = str(gen_err).lower()
